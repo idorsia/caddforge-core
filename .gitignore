@@ -1,0 +1,27 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*.so
+
+# Environments
+.venv/
+.env
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+.hatch/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# IDE/editor
+.idea/
+.vscode/
+
+# Project outputs
+runs/

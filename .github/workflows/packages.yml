@@ -1,0 +1,78 @@
+name: Build and publish Python distributions
+
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.11"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build distributions
+        run: |
+          python -m pip --isolated install --index-url https://pypi.org/simple --upgrade build twine packaging
+          python -m build
+          python -m twine check dist/*
+      - name: Install core and run regression tests
+        run: |
+          python -m pip --isolated install --index-url https://pypi.org/simple dist/*.whl pytest hypothesis
+          python -m pip check
+          python -m pytest -q
+          caddforge --help
+      - name: Check public release prerequisites
+        if: github.event_name == 'release' && vars.PYPI_PUBLISH_ENABLED == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          from email import message_from_bytes
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+          for path in Path("dist").glob("*.whl"):
+              with ZipFile(path) as wheel:
+                  record = next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA"))
+                  metadata = message_from_bytes(wheel.read(record))
+              assert Version(metadata["Version"]) == Version(os.environ["RELEASE_TAG"].removeprefix("v")), "Release tag/version mismatch"
+              assert "proprietary" not in str(metadata.get("License", "")).lower(), "Open-source licensing review required"
+              assert not any(item.startswith("Private ::") for item in metadata.get_all("Classifier", [])), "Private distribution"
+              for item in metadata.get_all("Requires-Dist", []):
+                  requirement = Requirement(item)
+                  assert not requirement.url, f"PyPI rejects direct URL dependency: {item}"
+                  assert requirement.name.lower().replace("_", "-") != "caddforge-idorsia", "Private dependency"
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions-${{ matrix.python }}
+          path: dist/*
+
+  publish:
+    if: github.event_name == 'release' && vars.PYPI_PUBLISH_ENABLED == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions-3.11
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

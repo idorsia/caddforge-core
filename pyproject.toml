@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "caddforge-core"
+description = "Core abstractions, CLI, and plugin system for the CADDForge toolbox."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "conda-pack>=0.9.1",
+  "typer>=0.9",
+  "pydantic>=2.5",
+  "pyyaml>=6.0",
+  "petname>=2.6",
+]
+dynamic = ["version"]
+authors = [
+  { name = "Manuel Sellner", email = "manuel.sellner@idorsia.com" },
+  { name = "Christoph Sager", email = "christoph.sager@idorsia.com" },
+]
+license = { text = "MIT" }
+
+[project.optional-dependencies]
+test = [
+  "pytest>=7.0",
+  "hypothesis>=6.0",
+]
+
+[project.scripts]
+caddforge = "caddforge.cli.main:app"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/caddforge"]
+
+[tool.ruff]
+line-length = 100
