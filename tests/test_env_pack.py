@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from caddforge.cli import main
@@ -310,8 +311,12 @@ def test_pack_env_cli_delegates_and_reports_errors(tmp_path: Path, monkeypatch) 
     assert getattr(exc_info.value, "exit_code", None) == 1
 
 
-def test_pack_env_cli_help_includes_ignore_missing_files() -> None:
-    result = CliRunner().invoke(main.app, ["pack-env", "--help"])
+@pytest.mark.parametrize("color", [False, True])
+def test_pack_env_cli_help_includes_ignore_missing_files(
+    color: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("typer.rich_utils.FORCE_TERMINAL", color)
+    result = CliRunner().invoke(main.app, ["pack-env", "--help"], color=color)
 
     assert result.exit_code == 0
-    assert "--ignore-missing-files" in result.output
+    assert "--ignore-missing-files" in Text.from_ansi(result.output).plain

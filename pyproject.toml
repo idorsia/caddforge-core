@@ -25,6 +25,8 @@ license = { text = "MIT" }
 test = [
   "pytest>=7.0",
   "hypothesis>=6.0",
+  "rdkit",
+  "rich>=13.8",
 ]
 
 [project.scripts]

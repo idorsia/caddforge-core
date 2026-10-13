@@ -1740,6 +1740,8 @@ def test_molecule_hydrogenate_processes_multirecord_sdf(tmp_path: Path) -> None:
 def test_pipeline_hydrogenate_repairs_only_selected_pose_paths(
     monkeypatch, tmp_path: Path
 ) -> None:
+    pytest.importorskip("rdkit")
+
     def fake_get_tool(section: str, name: str):
         tools = {
             ("dummy", "multipose-producer"): MultiPoseProducerTool(),

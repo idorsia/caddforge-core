@@ -1027,7 +1027,10 @@ This project is intended for open-source use. Add your preferred license text he
 `.github/workflows/release.yml` builds a wheel and source archive, validates
 metadata, and tests the installed wheel on Linux with Python 3.10 and 3.12.
 The lightweight test selection is recorded in `scripts/ci_tests.json`;
-external scientific engines are validated separately.
+external scientific engines are validated separately. Core CI installs the
+wheel with its `[test]` extra, including RDKit for molecular hydrogenation
+coverage. RDKit remains optional for runtime installations. CLI help tests
+check both plain and styled output.
 
 Pushing a matching `v*` release tag publishes the tested artifacts to PyPI.
 Branch pushes, pull requests and manual runs never publish. Configure a
