@@ -1,0 +1,96 @@
+name: CI and PyPI release
+'on':
+  push:
+    branches:
+      - '**'
+    tags:
+      - v*
+  pull_request: null
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build and validate distributions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: python -m pip --isolated install --index-url https://pypi.org/simple --upgrade build twine packaging
+      - name: Build wheel from source distribution
+        run: python -m build
+      - name: Validate package metadata
+        run: python -m twine check --strict dist/*
+      - name: Check distribution identity and release version
+        env:
+          IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/check_release.py .
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: distributions
+          path: dist/*
+          if-no-files-found: error
+  test:
+    name: Test wheel (Python ${{ matrix.python }})
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python:
+          - '3.10'
+          - '3.12'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: distributions
+          path: dist
+      - name: Install built wheel and test dependencies
+        shell: bash
+        run: |-
+          python -m pip --isolated install --index-url https://pypi.org/simple dist/*.whl
+          python -m pip --isolated install --index-url https://pypi.org/simple pytest packaging 'tomli; python_version < "3.11"' 'hypothesis'
+      - name: Test installed wheel outside the checkout
+        env:
+          MPLBACKEND: Agg
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        run: python scripts/run_ci_tests.py
+      - name: Check installed dependencies and CLI
+        run: |-
+          python -m pip check
+          caddforge --help
+  publish:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build
+      - test
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/caddforge-core/
+    permissions:
+      id-token: write
+    concurrency:
+      group: pypi-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.2
