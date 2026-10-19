@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 from pathlib import Path
 from typing import Any
 
 from .job import JobStatus
+from .filesystem import atomic_write_json
 
 
 @dataclass
@@ -70,6 +70,4 @@ class Result:
         Args:
             path: Target JSON file path.
         """
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as file:
-            json.dump(self.to_dict(), file, indent=2)
+        atomic_write_json(path, self.to_dict())

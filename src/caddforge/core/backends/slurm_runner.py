@@ -6,16 +6,12 @@ import argparse
 import os
 import sys
 import types
-from datetime import datetime
 from pathlib import Path
 
 from caddforge.core.job import JobStatus
 from caddforge.core.job_registry import REGISTRY_DISABLED_ENV, update_status
-from caddforge.core.results_export import export_results, should_auto_export_results
-from caddforge.core.result import Result
 from caddforge.core.runtime_context import (
     allocated_runtime_context,
-    invoke_workflow_callable,
     local_runtime_context,
 )
 
@@ -46,50 +42,6 @@ def _load_payload(path: Path):
         return pickle.load(handle)
 
 
-def _best_effort_update_status(job_id: str, status: JobStatus, **kwargs) -> None:
-    """Update the registry without letting registry I/O abort payload execution."""
-    try:
-        update_status(job_id, status, **kwargs)
-    except Exception as exc:
-        print(
-            f"[caddforge][registry] Failed to update job {job_id} to {status.value}: {exc}",
-            file=sys.stderr,
-        )
-
-
-def _persist_failure(job, run_dir: Path, registry_path: Path | None, error: Exception) -> None:
-    """Record failure information even if the callable raises.
-
-    Args:
-        job: Job metadata object.
-        run_dir: Run directory to write results and metadata.
-        registry_path: Optional registry path for status updates.
-        error: Raised exception captured from execution.
-    """
-    results_dir = run_dir / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    result = Result(
-        job_id=job.id,
-        tool_name=job.tool_name,
-        status=JobStatus.FAILED,
-        metrics={},
-        paths={},
-        extra={"error": str(error)},
-    )
-    result.save(results_dir / "results.json")
-
-    job.status = JobStatus.FAILED
-    job.finished_at = datetime.now().astimezone()
-    job.save_metadata(run_dir / "metadata.json")
-    if registry_path:
-        _best_effort_update_status(
-            job.id,
-            JobStatus.FAILED,
-            finished_at=job.finished_at,
-            registry_path=registry_path,
-        )
-
-
 def run_payload(payload_path: Path) -> None:
     """Execute a serialized payload produced by SlurmBackend.
 
@@ -111,60 +63,35 @@ def run_payload(payload_path: Path) -> None:
     previous_registry_disabled = os.environ.get(REGISTRY_DISABLED_ENV)
     os.environ[REGISTRY_DISABLED_ENV] = "1"
     try:
-        run_dir = Path(job.run_directory or Path.cwd())
+        from caddforge.core.execution_state import (
+            begin_attempt,
+            read_state,
+            save_handle,
+            process_start_ticks,
+        )
+        from caddforge.core.lifecycle import execute_job, JobExecutionError
+        import socket
+
+        run_dir = Path(job.run_directory or payload_path.parent)
         if not run_dir.is_absolute():
             run_dir = payload_path.parent
-        run_dir = run_dir.resolve()
-        job.run_directory = run_dir
-        results_dir = run_dir / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
-
-        job.started_at = datetime.now().astimezone()
-        job.status = JobStatus.RUNNING
-        job.save_metadata(run_dir / "metadata.json")
-        if registry_path:
-            _best_effort_update_status(
-                job.id,
-                JobStatus.RUNNING,
-                started_at=job.started_at,
-                registry_path=registry_path,
+        job.run_directory = run_dir.resolve()
+        if not read_state(job):
+            begin_attempt(job)
+        if job.backend == "slurm" and "SLURM_JOB_ID" in os.environ:
+            save_handle(job, slurm_job_id=os.environ["SLURM_JOB_ID"])
+            context = allocated_runtime_context(job)
+        else:
+            save_handle(
+                job,
+                local_pid=os.getpid(),
+                execution_host=socket.gethostname(),
+                local_start_ticks=process_start_ticks(os.getpid()),
             )
-
-        try:
-            context = (
-                allocated_runtime_context(job)
-                if "SLURM_JOB_ID" in os.environ
-                else local_runtime_context(job)
-            )
-            result: Result = invoke_workflow_callable(run_callable, job, context)
-            job.status = result.status
-            result.save(results_dir / "results.json")
-        except Exception as exc:  # pragma: no cover - defensive persistence
-            _persist_failure(job, run_dir, registry_path, exc)
-            raise
-        finally:
-            job.finished_at = datetime.now().astimezone()
-            if should_auto_export_results(job):
-                export_results(job)
-            if registry_path:
-                # Respect external cancellation updates.
-                try:
-                    from caddforge.core.job_registry import get_job
-
-                    existing = get_job(job.id, registry_path=registry_path)
-                except Exception:
-                    existing = None
-                status_to_set = job.status
-                if existing and existing.status == JobStatus.CANCELLED:
-                    status_to_set = JobStatus.CANCELLED
-                    job.status = JobStatus.CANCELLED
-                _best_effort_update_status(
-                    job.id,
-                    status_to_set,
-                    finished_at=job.finished_at,
-                    registry_path=registry_path,
-                )
-            job.save_metadata(run_dir / "metadata.json")
+            context = local_runtime_context(job)
+        result = execute_job(job, run_callable, context, registry_path=registry_path)
+        if result.status != JobStatus.COMPLETED:
+            raise JobExecutionError(result)
     finally:
         if previous_registry_disabled is None:
             os.environ.pop(REGISTRY_DISABLED_ENV, None)

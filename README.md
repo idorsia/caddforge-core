@@ -723,7 +723,22 @@ A `Result` is a standardized, serializable outcome (status, metrics, paths, extr
 `LogSync` periodically mirrors live log files from node-local scratch without allowing transient
 copy failures to interrupt a workflow. `ArtifactSyncQueue` asynchronously publishes completed,
 immutable files through atomic replacement, retries unresolved copies on a fixed interval, and
-returns any files still pending after its final copy pass.
+verifies SHA-256 before publication. Queue data files first, then use `depends_on` destination
+paths to publish a manifest only after its referenced data is verified. For changing manifests,
+use `enqueue_snapshot(source, destination, snapshot_directory=...)`: the queue owns immutable
+local snapshots and removes acknowledged or superseded copies after in-flight transfers finish.
+Unresolved snapshots remain available for recovery. Explicit `replace_pending=True` registrations
+are also supported; never mutate queued sources. Dependencies are validated for cycles and copies
+are identified by registration generation. `report` provides current queue state without stopping retries;
+`finalize()` returns any files still pending after its final copy pass. A workflow must check
+that report and the final log-sync report before reporting success, retain recoverable scratch
+on unresolved failures, and persist a local recovery record. These helpers handle copy errors;
+they cannot bound a hung filesystem call or preserve scratch against node loss or site cleanup.
+Use the public `filesystem.copy_verified` helper for verified stage-in. On allocated workers,
+`RuntimeContext.retain_scratch(reason)` requests preservation and
+`request_scratch_cleanup()` declares tool publication complete. The shared worker releases the
+retention marker only after its own result/metadata publication succeeds. Both Python and shell
+Slurm launchers respect this marker.
 
 ---
 
@@ -797,9 +812,18 @@ caddforge logs <job-id> --follow
 caddforge list-jobs --status running --status pending
 ```
 
-Follow mode prints newly synchronized `stdout.log` content until the job reaches a terminal state.
+For an execution graph, the parent job ID is the monitoring entry point: both print and follow
+mode combine the parent's and all declared children's stdout/stderr, labelled by stage and stream.
+The CLI reads existing graph metadata; no additional Slurm allocation is needed for monitoring.
+Follow mode prints newly synchronized content until the parent reaches a terminal state.
 Transient log-file or job-registry read failures are reported and retried, which is useful when run
-directories reside on an intermittently available shared filesystem.
+directories reside on an intermittently available shared filesystem. Event IDs are scoped to each
+source and execution attempt, and partial lines are retained across snapshot reads.
+
+Workers can use `caddforge.core.job_logs.worker_logging` for UTC timestamps, event identities and
+quiet-stage heartbeats. `caddforge.core.progress.StageProgress` supplies rate-limited progress,
+measured rates and stage-local ETA estimates, with an optional structured-snapshot callback.
+An ETA excludes scheduler wait and later stages; convergence-driven work may not have an ETA.
 
 Export results manually (copies `results/` back to the submission directory):
 ```bash
@@ -1037,3 +1061,42 @@ Branch pushes, pull requests and manual runs never publish. Configure a
 PyPI Trusted Publisher for the `idorsia` repository, `release.yml` workflow
 and `pypi` environment before pushing release tags. Core is published before the plugins; its runtime dependencies are resolved
 from public PyPI.
+
+### Dependent task execution (unreleased 0.23.0)
+
+`caddforge.core.task_graph` provides `Task` and `submit_task_graph` for an internal
+DAG of callable jobs. All nodes have independently registered jobs, validated configurations,
+input ports and predecessor success/all-done policies. The terminal finalizer must depend on
+every child. Local execution uses one serial, optionally detached coordinator. Slurm submits
+all nodes before waiting, with dependency flags implemented by `SlurmBackend.submit_dependent`.
+Both backends apply the same node policy and the shared `lifecycle.execute_job` worker.
+Plain-MD repeats and GaMD use this explicit finalization lifecycle. Legacy repeat-parent jobs
+remain readable. Status refresh only reconciles execution evidence; it does not run new reducers.
+
+The common callable-preparation helper is also used by normal workflow/pipeline submission.
+Workers return a `Result`; the shared lifecycle atomically publishes canonical and compatibility
+records, metadata, and an execution-attempt commit. A failed scientific result retains its full
+metrics and paths and produces a nonzero detached-worker exit. Results from a superseded or
+partially published attempt cannot authorize reuse. Earlier results, logs, handles and submission records are archived under
+`results/attempts/`; interrupted archival preserves restart authority and can be retried.
+Scientific checkpoint/chunk recovery remains the tool's responsibility.
+
+`execution_attempt.json` identifies the current attempt and publication state;
+`execution_handle.json` preserves the native Slurm ID or local PID/host/process identity across
+worker metadata updates. `execution_graph.json` records node IDs, directories and dependency
+policies. Submission/resume/cancellation use a nonblocking per-run advisory lock. Completed
+nodes are reused and live coordinator submissions are not duplicated. Graph APIs use
+`Backend.observe_status` to preserve unavailable scheduler observations as uncertainty.
+An uncertain submission acknowledgement blocks automatic resubmission rather than assuming no
+job was accepted. Inspect the scheduler, then call
+`execution_state.reconcile_submission(job, handle={"slurm_job_id": "VERIFIED_ID"})`, or
+`reconcile_submission(job, confirmed_absent=True)` only after independently confirming absence.
+A failed scheduler query is not confirmation. Advisory locking and atomic rename must be
+supported by the shared filesystem; no distributed exactly-once guarantee is claimed.
+
+`cancel_task_graph(parent, config)` stops the coordinator/reducer and remaining child handles.
+Detached local cancellation terminates the owned process group, checking host/process identity;
+synchronous local execution has no independently cancellable process handle. A lost local
+coordinator is reported as failed. An independent live local child is preserved until it finishes
+before a replacement coordinator can be submitted. Scientific preparation, calibration and
+reduction policies remain in tools; core has no GaMD-specific scientific dependencies.

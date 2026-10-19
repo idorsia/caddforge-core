@@ -22,6 +22,7 @@ from ..env_pack import (
     sidecar_path_for,
 )
 from ..filesystem import best_effort_chmod
+from ..execution_state import begin_attempt, restore_handle, save_handle, set_phase
 from ..job import Job, JobStatus
 from ..job_registry import get_job, record_job, update_status
 from ..result import Result
@@ -33,6 +34,7 @@ except Exception:  # pragma: no cover - fallback if cloudpickle is unavailable
 
 logger = logging.getLogger(__name__)
 
+_SCRATCH_CLEANUP = 'cleanup() { if [[ ! -f "$SLURM_TMPDIR/.caddforge-retain" ]]; then rm -rf "$SLURM_TMPDIR" 2>/dev/null || true; fi; }'
 _ENV_CACHE_MAX_AGE_DAYS = 14
 _ENV_CACHE_LOCK_TIMEOUT_SECONDS = 30 * 60
 
@@ -85,6 +87,10 @@ def _sha256_for_file_version(
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+class SubmissionRejectedError(RuntimeError):
+    """Slurm explicitly rejected a submission; no execution was accepted."""
 
 
 class SlurmJobHandle:
@@ -185,6 +191,8 @@ class SlurmBackend(Backend):
         """
         self._assert_slurm_available()
         run_dir = self._prepare_run_directory(job)
+        job.backend = self.name
+        begin_attempt(job)
         payload_path = run_dir / "slurm_payload.pkl"
         script_path = run_dir / "slurm_job.sh"
         results_dir = run_dir / "results"
@@ -200,10 +208,15 @@ class SlurmBackend(Backend):
         self._write_payload(payload_path, job, run_callable)
         self._write_script(script_path, payload_path, run_dir)
 
-        slurm_job_id = self._submit_script(script_path, run_dir)
-        job.metadata["slurm_job_id"] = slurm_job_id
+        set_phase(job, "submitting")
+        try:
+            slurm_job_id = self._submit_script(script_path, run_dir)
+        except SubmissionRejectedError:
+            set_phase(job, "rejected")
+            raise
+        # Keep the submission intent if acknowledgement/handle persistence fails.
+        save_handle(job, slurm_job_id=slurm_job_id)
         job.metadata.setdefault("backend", self.name)
-        job.save_metadata(run_dir / "metadata.json")
         record_job(job, registry_path=self.registry_path)
 
         return SlurmJobHandle(job.id, slurm_job_id)
@@ -242,6 +255,42 @@ class SlurmBackend(Backend):
         job.save_metadata(run_dir / "metadata.json")
         record_job(job, registry_path=self.registry_path)
         return SlurmJobHandle(job.id, slurm_job_id)
+
+    def restore_handle(self, job: Job) -> SlurmJobHandle | None:
+        restore_handle(job)
+        identifier = job.metadata.get("slurm_job_id")
+        return SlurmJobHandle(job.id, str(identifier)) if identifier else None
+
+    def observe_status(self, job: Job) -> JobStatus | None:
+        handle = self.restore_handle(job)
+        if handle is None:
+            return None
+        state = self._query_sacct(handle.slurm_job_id) or self._query_squeue(handle.slurm_job_id)
+        return self._map_slurm_state(state) if state else None
+
+    def submit_dependent(
+        self,
+        job: Job,
+        run_callable: Callable[[Job], Result],
+        dependencies: tuple[JobHandle, ...] = (),
+        *,
+        require_success: bool = True,
+    ) -> JobHandle:
+        original = self.sbatch_options
+        if dependencies:
+            if any(option.startswith("--dependency") for option in original):
+                raise ValueError("Explicit sbatch dependencies conflict with graph dependencies")
+            condition = "afterok" if require_success else "afterany"
+            identifiers = ":".join(str(handle.slurm_job_id) for handle in dependencies)
+            self.sbatch_options = [
+                *original,
+                f"--dependency={condition}:{identifiers}",
+                "--kill-on-invalid-dep=yes",
+            ]
+        try:
+            return self.submit(job, run_callable)
+        finally:
+            self.sbatch_options = original
 
     def query_status(self, handle: SlurmJobHandle, *, persist: bool = True) -> JobStatus:
         """Return the Slurm-derived status for a job.
@@ -332,9 +381,7 @@ class SlurmBackend(Backend):
         job.run_directory = run_dir
         return run_dir
 
-    def _write_payload(
-        self, path: Path, job: Job, run_callable: Callable[[Job], Result]
-    ) -> None:
+    def _write_payload(self, path: Path, job: Job, run_callable: Callable[[Job], Result]) -> None:
         """Serialize the job and callable for execution on the compute node.
 
         Args:
@@ -342,6 +389,7 @@ class SlurmBackend(Backend):
             job: Job metadata.
             run_callable: Callable to execute on the node.
         """
+        job.backend = self.name
         with _suppress_callable_registry_path(run_callable):
             payload = {
                 "job": job.to_metadata_dict(),
@@ -370,7 +418,7 @@ class SlurmBackend(Backend):
             "# Do not trust an inherited SLURM_TMPDIR from a submitting Slurm job.",
             "# Prefer shared scratch roots and user subdirectories before /tmp.",
             'SCRATCH_BASE=""',
-            'for d in /scratch /localscratch /local; do',
+            "for d in /scratch /localscratch /local; do",
             '  for candidate in "$d" "$d/${USER:-}"; do',
             '    if [[ -n "$candidate" && -d "$candidate" && -w "$candidate" ]]; then',
             '      SCRATCH_BASE="$candidate"',
@@ -382,7 +430,7 @@ class SlurmBackend(Backend):
             '  SCRATCH_BASE="/tmp"',
             "fi",
             'SLURM_TMPDIR="${SCRATCH_BASE:-/tmp}/slurm_${USER:-unknown}_${SLURM_JOB_ID:-manual_$$}"',
-            'export SLURM_TMPDIR',
+            "export SLURM_TMPDIR",
             'export CADD_FORGE_SCRATCH_DIR="$SLURM_TMPDIR"',
             'mkdir -p "$SLURM_TMPDIR"',
             "",
@@ -397,7 +445,7 @@ class SlurmBackend(Backend):
             'export TORCHANI_CACHE_DIR="${TORCHANI_CACHE_DIR:-$CADD_FORGE_TMP/torchani}"',
             'mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TORCHANI_CACHE_DIR"',
             "",
-            'cleanup() { rm -rf "$SLURM_TMPDIR" 2>/dev/null || true; }',
+            _SCRATCH_CLEANUP,
             "trap cleanup EXIT",
             *self.setup_commands,
             f'cd "{run_dir}"',
@@ -468,9 +516,7 @@ class SlurmBackend(Backend):
     @staticmethod
     def _build_env_cache_key(filename: str, digest: str) -> str:
         """Build a filesystem-safe cache key from an archive name and digest."""
-        safe_name = "".join(
-            char if char.isalnum() or char in ".-_" else "_" for char in filename
-        )
+        safe_name = "".join(char if char.isalnum() or char in ".-_" else "_" for char in filename)
         safe_name = safe_name.strip("._-") or "environment"
         return f"{safe_name}--{digest}"
 
@@ -495,7 +541,7 @@ class SlurmBackend(Backend):
                     'if [[ -f "$CADD_FORGE_ENV_ROOT/bin/conda-unpack" ]]; then',
                     '  "$CADD_FORGE_ENV_ROOT/bin/python" '
                     '"$CADD_FORGE_ENV_ROOT/bin/conda-unpack" || true',
-                    'fi',
+                    "fi",
                 ]
             )
         else:
@@ -517,38 +563,38 @@ class SlurmBackend(Backend):
                     'CADD_FORGE_ENV_ROOT="$ENV_CACHE_ENVS/$ENV_CACHE_KEY"',
                     'ENV_CACHE_LOCK="$ENV_CACHE_LOCKS/$ENV_CACHE_KEY.lock"',
                     'mkdir -p "$ENV_CACHE_ENVS" "$ENV_CACHE_LOCKS" "$ENV_CACHE_STAGING"',
-                    '# Remove expired entries only when no job holds their shared lock.',
-                    'while IFS= read -r -d \'\' marker; do',
+                    "# Remove expired entries only when no job holds their shared lock.",
+                    "while IFS= read -r -d '' marker; do",
                     '  entry="${marker%/.last_used}"',
                     '  entry_key="${entry##*/}"',
                     '  exec {cleanup_fd}>"$ENV_CACHE_LOCKS/$entry_key.lock"',
                     '  if flock -n -x "$cleanup_fd"; then',
                     f'    if [[ -f "$marker" ]] && find "$marker" -mmin '
-                    f'+{max_age_minutes} -print -quit | grep -q .; then',
+                    f"+{max_age_minutes} -print -quit | grep -q .; then",
                     '      rm -rf -- "$entry"',
-                    '    fi',
-                    '  fi',
-                    '  exec {cleanup_fd}>&-',
+                    "    fi",
+                    "  fi",
+                    "  exec {cleanup_fd}>&-",
                     f'done < <(find "$ENV_CACHE_ENVS" -mindepth 2 -maxdepth 2 -type f '
-                    f'-name .last_used -mmin +{max_age_minutes} -print0 2>/dev/null)',
-                    '# File descriptor 9 retains the shared usage lock for the job lifetime.',
+                    f"-name .last_used -mmin +{max_age_minutes} -print0 2>/dev/null)",
+                    "# File descriptor 9 retains the shared usage lock for the job lifetime.",
                     'exec 9>"$ENV_CACHE_LOCK"',
-                    'while true; do',
-                    f'  if ! flock -s -w {timeout} 9; then',
+                    "while true; do",
+                    f"  if ! flock -s -w {timeout} 9; then",
                     '    echo "Timed out waiting for cached environment $ENV_CACHE_KEY" >&2',
-                    '    exit 1',
-                    '  fi',
+                    "    exit 1",
+                    "  fi",
                     '  if [[ -x "$CADD_FORGE_ENV_ROOT/bin/python" &&',
                     '        -f "$CADD_FORGE_ENV_ROOT/.caddforge_complete" &&',
                     '        "$(cat "$CADD_FORGE_ENV_ROOT/.caddforge_complete")" '
                     '== "$ENV_PACK_SHA256" ]]; then',
-                    '    break',
-                    '  fi',
-                    '  flock -u 9',
-                    f'  if ! flock -x -w {timeout} 9; then',
+                    "    break",
+                    "  fi",
+                    "  flock -u 9",
+                    f"  if ! flock -x -w {timeout} 9; then",
                     '    echo "Timed out installing cached environment $ENV_CACHE_KEY" >&2',
-                    '    exit 1',
-                    '  fi',
+                    "    exit 1",
+                    "  fi",
                     '  if [[ ! -x "$CADD_FORGE_ENV_ROOT/bin/python" ||',
                     '        ! -f "$CADD_FORGE_ENV_ROOT/.caddforge_complete" ||',
                     '        "$(cat "$CADD_FORGE_ENV_ROOT/.caddforge_complete" '
@@ -556,36 +602,36 @@ class SlurmBackend(Backend):
                     '    rm -rf -- "$CADD_FORGE_ENV_ROOT"',
                     '    ENV_STAGE="$ENV_CACHE_STAGING/$ENV_CACHE_KEY.${SLURM_JOB_ID:-manual}.$$"',
                     '    rm -rf -- "$ENV_STAGE"',
-                    '    (',
+                    "    (",
                     '      trap \'rm -rf -- "$ENV_STAGE" "$CADD_FORGE_ENV_ROOT"\' EXIT',
                     '      mkdir -p "$ENV_STAGE"',
                     '      ENV_PACK_COPY="$SLURM_TMPDIR/env-pack-$ENV_PACK_SHA256.tar.gz"',
                     '      cp -- "$ENV_PACK_SOURCE" "$ENV_PACK_COPY"',
                     '      ENV_PACK_ACTUAL_SHA256="$(sha256sum "$ENV_PACK_COPY" '
-                    '| awk \'{print $1}\')"',
+                    "| awk '{print $1}')\"",
                     '      if [[ "$ENV_PACK_ACTUAL_SHA256" != "$ENV_PACK_SHA256" ]]; then',
                     '        echo "Slurm environment pack checksum changed or copy was corrupted" '
-                    '>&2',
-                    '        exit 1',
-                    '      fi',
+                    ">&2",
+                    "        exit 1",
+                    "      fi",
                     '      tar -xzf "$ENV_PACK_COPY" -C "$ENV_STAGE"',
                     '      if [[ ! -x "$ENV_STAGE/bin/python" ]]; then',
                     '        echo "Packed environment does not contain executable bin/python" >&2',
-                    '        exit 1',
-                    '      fi',
+                    "        exit 1",
+                    "      fi",
                     '      mv -- "$ENV_STAGE" "$CADD_FORGE_ENV_ROOT"',
                     '      if [[ -f "$CADD_FORGE_ENV_ROOT/bin/conda-unpack" ]]; then',
                     '        "$CADD_FORGE_ENV_ROOT/bin/python" '
                     '"$CADD_FORGE_ENV_ROOT/bin/conda-unpack"',
-                    '      fi',
-                    '      printf \'%s\\n\' "$ENV_PACK_SHA256" '
+                    "      fi",
+                    "      printf '%s\\n' \"$ENV_PACK_SHA256\" "
                     '> "$CADD_FORGE_ENV_ROOT/.caddforge_complete"',
                     '      touch "$CADD_FORGE_ENV_ROOT/.last_used"',
-                    '      trap - EXIT',
-                    '    )',
-                    '  fi',
-                    '  flock -u 9',
-                    'done',
+                    "      trap - EXIT",
+                    "    )",
+                    "  fi",
+                    "  flock -u 9",
+                    "done",
                     'touch "$CADD_FORGE_ENV_ROOT/.last_used"',
                 ]
             )
@@ -596,7 +642,7 @@ class SlurmBackend(Backend):
                 "unset MAMBA_EXE",
                 "unset PIXI_EXE PIXI_IN_SHELL PIXI_PROJECT_MANIFEST",
                 "export CONDA_SHLVL=0",
-                'export CADD_FORGE_ENV_ROOT',
+                "export CADD_FORGE_ENV_ROOT",
                 'export PATH="$CADD_FORGE_ENV_ROOT/bin:$PATH"',
             ]
         )
@@ -627,7 +673,7 @@ class SlurmBackend(Backend):
             "# Do not trust an inherited SLURM_TMPDIR from a submitting Slurm job.",
             "# Prefer shared scratch roots and user subdirectories before /tmp.",
             'SCRATCH_BASE=""',
-            'for d in /scratch /localscratch /local; do',
+            "for d in /scratch /localscratch /local; do",
             '  for candidate in "$d" "$d/${USER:-}"; do',
             '    if [[ -n "$candidate" && -d "$candidate" && -w "$candidate" ]]; then',
             '      SCRATCH_BASE="$candidate"',
@@ -639,7 +685,7 @@ class SlurmBackend(Backend):
             '  SCRATCH_BASE="/tmp"',
             "fi",
             'SLURM_TMPDIR="${SCRATCH_BASE:-/tmp}/slurm_${USER:-unknown}_${SLURM_JOB_ID:-manual_$$}"',
-            'export SLURM_TMPDIR',
+            "export SLURM_TMPDIR",
             'export CADD_FORGE_SCRATCH_DIR="$SLURM_TMPDIR"',
             'mkdir -p "$SLURM_TMPDIR"',
             "",
@@ -654,7 +700,7 @@ class SlurmBackend(Backend):
             'export TORCHANI_CACHE_DIR="${TORCHANI_CACHE_DIR:-$CADD_FORGE_TMP/torchani}"',
             'mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TORCHANI_CACHE_DIR"',
             "",
-            'cleanup() { rm -rf "$SLURM_TMPDIR" 2>/dev/null || true; }',
+            _SCRATCH_CLEANUP,
             "trap cleanup EXIT",
             *self.setup_commands,
             f'cd "{run_dir}"',
@@ -716,7 +762,7 @@ class SlurmBackend(Backend):
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
-            raise RuntimeError(f"sbatch submission failed: {result.stderr.strip()}")
+            raise SubmissionRejectedError(f"sbatch submission failed: {result.stderr.strip()}")
 
         job_id_output = result.stdout.strip()
         slurm_job_id = job_id_output.split(";")[0]

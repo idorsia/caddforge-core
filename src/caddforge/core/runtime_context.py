@@ -12,6 +12,12 @@ from typing import Any, Callable
 
 from .job import Job
 from .result import Result
+from .filesystem import atomic_write_json
+
+
+@dataclass
+class _ScratchState:
+    cleanup_requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -27,10 +33,35 @@ class RuntimeContext:
     allocated_runtime: bool = False
     submission_cwd: Path | None = None
     environment: dict[str, str] = field(default_factory=dict)
+    managed_execution: bool = False
+    _scratch_state: _ScratchState = field(default_factory=_ScratchState, repr=False, compare=False)
 
     def scratch_subdir(self, name: str) -> Path:
         """Return a backend-provided scratch subdirectory for this job."""
         return self.scratch_dir / name
+
+    def retain_scratch(self, reason: str) -> None:
+        """Protect allocated scratch until its outer execution is safely persisted."""
+        self._scratch_state.cleanup_requested = False
+        if self.allocated_runtime:
+            atomic_write_json(
+                self.scratch_dir / ".caddforge-retain",
+                {
+                    "run_directory": str(self.run_dir),
+                    "reason": reason,
+                },
+            )
+
+    def request_scratch_cleanup(self) -> None:
+        """Declare tool output persistence complete; managed workers defer release."""
+        self._scratch_state.cleanup_requested = True
+        if not self.managed_execution:
+            self.finish_persistence()
+
+    def finish_persistence(self) -> None:
+        """Release scratch protection after all framework persistence succeeds."""
+        if self.allocated_runtime and self._scratch_state.cleanup_requested:
+            (self.scratch_dir / ".caddforge-retain").unlink(missing_ok=True)
 
 
 def context_from_job(
@@ -46,14 +77,14 @@ def context_from_job(
     env = dict(environment or os.environ)
     if allocated_runtime is None:
         allocated_runtime = bool(
-            env.get("CADD_FORGE_SCRATCH_DIR")
-            or env.get("SLURM_JOB_ID")
-            or env.get("SLURM_TMPDIR")
+            env.get("CADD_FORGE_SCRATCH_DIR") or env.get("SLURM_JOB_ID") or env.get("SLURM_TMPDIR")
         )
     results_dir = run_dir / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     if scratch_dir is None and allocated_runtime:
-        scratch_raw = env.get("CADD_FORGE_SCRATCH_DIR") or env.get("SLURM_TMPDIR") or env.get("TMPDIR")
+        scratch_raw = (
+            env.get("CADD_FORGE_SCRATCH_DIR") or env.get("SLURM_TMPDIR") or env.get("TMPDIR")
+        )
         if scratch_raw:
             scratch_dir = Path(scratch_raw)
         else:
@@ -127,7 +158,8 @@ def invoke_workflow_callable(
     positional_params = [
         param
         for param in params
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     accepts_context = accepts_context or len(positional_params) >= 2
     if accepts_context:
@@ -135,7 +167,9 @@ def invoke_workflow_callable(
     return run_callable(job)
 
 
-def invoke_with_optional_context(callable_obj: Callable[..., Any], *args: Any, context: RuntimeContext) -> Any:
+def invoke_with_optional_context(
+    callable_obj: Callable[..., Any], *args: Any, context: RuntimeContext
+) -> Any:
     """Call a helper with context when its signature accepts it."""
     try:
         signature = inspect.signature(callable_obj)
@@ -147,7 +181,8 @@ def invoke_with_optional_context(callable_obj: Callable[..., Any], *args: Any, c
     positional_params = [
         param
         for param in params
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     accepts_context = accepts_context or len(positional_params) > len(args)
     if accepts_context:

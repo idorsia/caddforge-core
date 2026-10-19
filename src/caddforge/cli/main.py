@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
-import re
 import shutil
 import time
 from pathlib import Path
@@ -30,6 +30,7 @@ from caddforge.core.runtime_helpers import normalize_registry_path as normalize_
 from caddforge.plugins import discover_tools, get_tool
 from caddforge.core.job import JobStatus
 from caddforge.core.job_registry import get_job, list_jobs
+from caddforge.core.job_logs import LogCursor, job_log_sources
 from caddforge.tools.backend_check import BackendCheckConfig, BackendCheckWorkflow
 
 app = typer.Typer(help="CADDForge CLI (skeleton).")
@@ -457,7 +458,7 @@ def logs(
         False,
         "--follow",
         "-f",
-        help="Continue printing new log content until the job is terminal.",
+        help="Follow the job and its task-graph child logs until the job is terminal.",
     ),
     poll_interval: float = typer.Option(
         1.0,
@@ -479,70 +480,42 @@ def logs(
         typer.echo("Job has no run directory recorded.")
         raise typer.Exit(code=1)
     log_path = Path(job.run_directory) / "stdout.log"
-    if not follow and not log_path.exists():
-        typer.echo(f"No log file found at {log_path}")
-        raise typer.Exit(code=1)
     if not follow:
-        try:
-            typer.echo(log_path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            typer.echo(f"Could not read log file {log_path}: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
+        found = False
+        for source, label in job_log_sources(job).items():
+            try:
+                content = source.read_text(encoding="utf-8", errors="replace")
+                for line in content.splitlines(keepends=True):
+                    rendered = f"[{label}] {line}" if label else line
+                    typer.echo(rendered, nl=not line.endswith(("\n", "\r")))
+                found = True
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                typer.echo(f"Could not read log file {source}: {exc}", err=True)
+        if not found:
+            typer.echo(f"No log files available for job {job_id}")
+            raise typer.Exit(code=1)
         return
 
     _follow_log(job_id, log_path, poll_interval=poll_interval)
 
 
-_LOG_EVENT_SEQUENCE = re.compile(r"\bevent=(\d+)\b")
-
-
 def _follow_log(job_id: str, log_path: Path, *, poll_interval: float) -> None:
-    """Follow a possibly synchronized log without failing on transient I/O."""
-    offset = 0
-    unavailable = False
+    """Use the parent as a live driver stream for every declared child log."""
+    cursors: dict[Path, LogCursor] = {}
+    unavailable: set[Path] = set()
     terminal_since: float | None = None
-    seen_sequences: set[int] = set()
+    last_activity: float | None = None
+    sources = {log_path: ""}
 
     try:
         while True:
-            read_succeeded = False
-            try:
-                size = log_path.stat().st_size
-                if size < offset:
-                    offset = 0
-                with log_path.open("rb") as handle:
-                    handle.seek(offset)
-                    payload = handle.read()
-                    offset = handle.tell()
-                read_succeeded = True
-                if unavailable:
-                    typer.echo(
-                        f"Log share available again: {log_path}",
-                        err=True,
-                    )
-                    unavailable = False
-                if payload:
-                    decoded = payload.decode("utf-8", errors="replace")
-                    for line in decoded.splitlines(keepends=True):
-                        match = _LOG_EVENT_SEQUENCE.search(line)
-                        if match is not None:
-                            sequence = int(match.group(1))
-                            if sequence in seen_sequences:
-                                continue
-                            seen_sequences.add(sequence)
-                        typer.echo(line, nl=not line.endswith(("\n", "\r")))
-            except OSError as exc:
-                if not unavailable:
-                    typer.echo(
-                        f"Log temporarily unavailable ({exc}); waiting for recovery.",
-                        err=True,
-                    )
-                    unavailable = True
-
-            terminal = False
+            terminal, current = False, None
             try:
                 current = get_job(job_id)
                 if current is not None:
+                    sources = job_log_sources(current)
                     _maybe_refresh_status_from_backend(current)
                     terminal = current.status in {
                         JobStatus.COMPLETED,
@@ -556,7 +529,41 @@ def _follow_log(job_id: str, log_path: Path, *, poll_interval: float) -> None:
                         err=True,
                     )
 
+            read_succeeded, emitted = False, False
+            read_failed = False
+            for source, label in sources.items():
+                try:
+                    lines = cursors.setdefault(source, LogCursor()).read(source, final=terminal)
+                    read_succeeded = True
+                    if source in unavailable:
+                        typer.echo(f"Log share available again: {source}", err=True)
+                        unavailable.remove(source)
+                    for line in lines:
+                        rendered = f"[{label}] {line}" if label else line
+                        typer.echo(rendered, nl=not line.endswith(("\n", "\r")))
+                        emitted = True
+                except FileNotFoundError:
+                    # Pending/dependency-cancelled graph nodes may have no logs.
+                    continue
+                except OSError as exc:
+                    read_failed = True
+                    if source not in unavailable:
+                        typer.echo(
+                            f"Log temporarily unavailable ({exc}); waiting for recovery.", err=True
+                        )
+                        unavailable.add(source)
+            read_succeeded = read_succeeded and not read_failed
             now = time.monotonic()
+            if emitted:
+                last_activity = now
+            elif not terminal and (last_activity is None or now - last_activity >= 30):
+                state = current.status.value if current is not None else "UNKNOWN"
+                timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                typer.echo(
+                    f"[{timestamp} driver] Parent {job_id}: {state}; waiting for stage output "
+                    f"({len(sources)} log streams)."
+                )
+                last_activity = now
             if terminal:
                 if terminal_since is None:
                     terminal_since = now

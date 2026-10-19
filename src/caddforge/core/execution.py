@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from caddforge.config import BaseConfig
 
 from .artifacts import InputPort
+from .filesystem import atomic_write_json
 from .backend import Backend
 from .backends import LocalBackend
 from .job import Job
@@ -20,7 +21,6 @@ from .job_registry import record_job
 from .result import Result
 from .runtime_inputs import build_runtime_input_plan, wrap_runtime_inputs
 from .runtime_helpers import build_slurm_backend_from_config, normalize_registry_path
-
 
 EmitFn = Callable[[str], None]
 
@@ -62,11 +62,7 @@ def default_run_directory(runs_root: Path | str, job_id: str) -> Path:
 def persist_config(cfg: BaseConfig, run_dir: Path) -> Path:
     """Persist a workflow config to the canonical restart path."""
     config_path = run_dir / "config.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps(cfg.model_dump(), indent=2, default=str),
-        encoding="utf-8",
-    )
+    atomic_write_json(config_path, cfg.model_dump(), default=str)
     return config_path
 
 
@@ -138,7 +134,11 @@ def prepare_workflow_job(
     if cfg.run_directory is None and runs_root_path != Path("runs"):
         run_dir = default_run_directory(runs_root_path, job.id)
     else:
-        run_dir = Path(job.run_directory) if job.run_directory else default_run_directory(runs_root_path, job.id)
+        run_dir = (
+            Path(job.run_directory)
+            if job.run_directory
+            else default_run_directory(runs_root_path, job.id)
+        )
     run_dir = run_dir.expanduser().resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     job.run_directory = run_dir
@@ -182,7 +182,9 @@ def build_backend(
         if (wheelhouse is None) ^ (requirements is None):
             raise ValueError("slurm_wheelhouse and slurm_requirements must be provided together.")
 
-        cfg_for_backend.slurm_partition = opts.slurm_partition or getattr(cfg, "slurm_partition", None)
+        cfg_for_backend.slurm_partition = opts.slurm_partition or getattr(
+            cfg, "slurm_partition", None
+        )
         cfg_for_backend.slurm_time = opts.slurm_time or getattr(cfg, "slurm_time", None)
         cfg_for_backend.slurm_account = opts.slurm_account or getattr(cfg, "slurm_account", None)
         cfg_for_backend.slurm_nodes = (
@@ -233,11 +235,19 @@ def load_result_for_job(job: Job) -> Result | None:
     """Load the canonical result for a job if it exists."""
     if not job.run_directory:
         return None
+    from .execution_state import read_state
+
+    state = read_state(job)
+    if state and state.get("phase") != "terminal":
+        return None
     results_dir = Path(job.run_directory) / "results"
     for filename in ("result_record.json", "results.json"):
         result_path = results_dir / filename
         if result_path.exists():
-            return Result.from_dict(json.loads(result_path.read_text(encoding="utf-8")))
+            result = Result.from_dict(json.loads(result_path.read_text(encoding="utf-8")))
+            if state and result.extra.get("execution_attempt") != state.get("attempt_id"):
+                return None
+            return result
     return None
 
 
@@ -257,9 +267,7 @@ def prepare_runtime_callable(
     staging_mode = (
         "shared"
         if backend_name == "slurm" and effective_nodes > 1
-        else "node_local"
-        if backend_name == "slurm"
-        else "local"
+        else "node_local" if backend_name == "slurm" else "local"
     )
     return wrap_runtime_inputs(run_callable, runtime_plan, staging_mode=staging_mode)
 
@@ -310,6 +318,29 @@ def submit_workflow(
     )
 
 
+def prepare_callable_job(
+    job: Job,
+    cfg: BaseConfig,
+    *,
+    backend_name: str,
+    submission_cwd: Path | None = None,
+) -> None:
+    """Apply the shared preparation contract to an already identified callable job."""
+    normalize_registry_path(cfg)
+    resolve_existing_config_paths(cfg, base_dir=submission_cwd)
+    if job.run_directory is None:
+        job.run_directory = default_run_directory(cfg.run_directory or Path("runs"), job.id)
+    job.run_directory = Path(job.run_directory).expanduser().resolve()
+    job.run_directory.mkdir(parents=True, exist_ok=True)
+    job.backend = backend_name
+    job.metadata.setdefault("backend", backend_name)
+    job.metadata.setdefault("submission_cwd", str(Path(submission_cwd or Path.cwd()).resolve()))
+    job.metadata["export_results"] = bool(getattr(cfg, "export_results", False))
+    persist_config(cfg, job.run_directory)
+    job.save_metadata(job.run_directory / "metadata.json")
+    record_job(job, registry_path=cfg.registry_path)
+
+
 def submit_prepared_workflow_job(
     workflow,
     cfg: BaseConfig,
@@ -323,22 +354,8 @@ def submit_prepared_workflow_job(
     input_ports: tuple[InputPort, ...] = (),
 ) -> Job:
     """Persist and submit an already prepared job through the selected backend."""
-    normalize_registry_path(cfg)
     _resolve_submission_paths(workflow, cfg, submission_cwd)
-    if job.run_directory is None:
-        job.run_directory = default_run_directory(cfg.run_directory or Path("runs"), job.id)
-    job.run_directory = Path(job.run_directory).expanduser().resolve()
-    job.run_directory.mkdir(parents=True, exist_ok=True)
-    job.backend = backend_name
-    if not isinstance(job.metadata, dict):
-        job.metadata = {}
-    job.metadata["backend"] = backend_name
-    if "submission_cwd" not in job.metadata:
-        job.metadata["submission_cwd"] = str(Path(submission_cwd or Path.cwd()).resolve())
-    job.metadata["export_results"] = bool(getattr(cfg, "export_results", False))
-    persist_config(cfg, Path(job.run_directory))
-    job.save_metadata(Path(job.run_directory) / "metadata.json")
-    record_job(job, registry_path=cfg.registry_path)
+    prepare_callable_job(job, cfg, backend_name=backend_name, submission_cwd=submission_cwd)
 
     if emit is not None:
         emit(f"Job created: {job.id} (run dir: {job.run_directory})")

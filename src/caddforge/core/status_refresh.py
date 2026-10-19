@@ -38,6 +38,24 @@ def refresh_job_status(
     """
     # Handle parent jobs that orchestrate children (e.g., repeat_parent).
     metadata = job.metadata or {}
+    from .execution_state import read_state
+
+    if metadata.get("job_kind") == "execution_graph":
+        _refresh_attempt_job(job, registry_path=registry_path)
+        if job.status == JobStatus.PENDING:
+            for child_id in metadata.get("child_job_ids", []):
+                child = get_job(child_id, registry_path=registry_path)
+                if child is not None:
+                    refresh_job_status(child, registry_path=registry_path)
+                    if child.status == JobStatus.RUNNING:
+                        job.status = JobStatus.RUNNING
+                        break
+        job.save_metadata(Path(job.run_directory) / "metadata.json")
+        record_job(job, registry_path=registry_path)
+        return job
+    if job.run_directory is not None and read_state(job):
+        _refresh_attempt_job(job, registry_path=registry_path)
+        return job
     if metadata.get("job_kind") == "repeat_parent" and job.status not in _TERMINAL_STATUSES:
         _refresh_repeat_parent(job, registry_path=registry_path)
         return job
@@ -48,6 +66,49 @@ def refresh_job_status(
 
     _refresh_external_job(job, registry_path=registry_path)
     return job
+
+
+def _refresh_attempt_job(job: Job, *, registry_path: Path | None) -> None:
+    """Reconcile worker evidence and durable handles without executing tool code."""
+    from .execution import build_backend, load_result_for_job
+    from caddforge.config import BaseConfig
+    from .execution_state import read_state, restore_handle
+
+    local = _load_job_metadata(job)
+    if local is not None:
+        job.status, job.started_at, job.finished_at = (
+            local.status,
+            local.started_at,
+            local.finished_at,
+        )
+        job.metadata.update(local.metadata)
+    restore_handle(job)
+    state = read_state(job)
+    result = load_result_for_job(job)
+    if result is not None:
+        job.status = result.status
+    elif state.get("status") in {s.value for s in _TERMINAL_STATUSES}:
+        job.status = JobStatus(state["status"])
+        if job.status == JobStatus.COMPLETED:
+            job.status = JobStatus.FAILED
+            job.metadata["execution_error"] = (
+                "Committed result is missing or does not match its attempt"
+            )
+    else:
+        backend = build_backend(job.backend, BaseConfig(registry_path=registry_path))
+        if backend.restore_handle(job) is not None:
+            observed = backend.observe_status(job)
+            if observed is None:
+                job.metadata["execution_uncertain"] = True
+            else:
+                job.status = JobStatus.FAILED if observed == JobStatus.COMPLETED else observed
+                job.metadata.pop("execution_uncertain", None)
+        elif state.get("phase") in {"submitting", "uncertain"}:
+            job.metadata["execution_uncertain"] = True
+    if job.status in _TERMINAL_STATUSES:
+        job.finished_at = job.finished_at or datetime.now().astimezone()
+    job.save_metadata(Path(job.run_directory) / "metadata.json")
+    record_job(job, registry_path=registry_path)
 
 
 def refresh_jobs_status(
@@ -71,6 +132,9 @@ def refresh_jobs_status(
 
 
 def _refresh_slurm_job(job: Job, *, registry_path: Path | None) -> None:
+    from .execution_state import restore_handle
+
+    restore_handle(job)
     slurm_job_id = job.metadata.get("slurm_job_id") if job.metadata else None
     if not slurm_job_id:
         return
@@ -123,6 +187,12 @@ def _refresh_repeat_parent(job: Job, *, registry_path: Path | None) -> None:
     tool's registered finalizer (if available) or produces a minimal parent result.
     """
     metadata = job.metadata or {}
+    if metadata.get("coordinator_managed"):
+        local = _load_job_metadata(job)
+        if local is not None:
+            job.status, job.finished_at = local.status, local.finished_at
+            record_job(job, registry_path=registry_path)
+        return
     child_job_ids = metadata.get("child_job_ids")
     if not child_job_ids:
         logger.debug("repeat_parent %s: no child_job_ids in metadata, skipping", job.id)
@@ -221,17 +291,21 @@ def _finalize_repeat_parent(
                     result_path = str(candidate)
                     break
 
-        replica_results.append({
-            "job_id": child_id,
-            "seed": seed,
-            "status": status.value,
-            "output_dir": output_dir,
-        })
-        manifest_entries.append({
-            "replica_index": i,
-            "job_id": child_id,
-            "result_path": result_path,
-        })
+        replica_results.append(
+            {
+                "job_id": child_id,
+                "seed": seed,
+                "status": status.value,
+                "output_dir": output_dir,
+            }
+        )
+        manifest_entries.append(
+            {
+                "replica_index": i,
+                "job_id": child_id,
+                "result_path": result_path,
+            }
+        )
 
         if status == JobStatus.COMPLETED:
             completed_count += 1
@@ -290,19 +364,13 @@ def _load_job_metadata(job: Job) -> Job | None:
 
 def _load_local_result_status(job: Job) -> JobStatus | None:
     """Load terminal status from job-local result files, if present."""
-    if job.run_directory is None:
+    from .execution import load_result_for_job
+
+    try:
+        result = load_result_for_job(job)
+        return result.status if result is not None else None
+    except (OSError, ValueError, KeyError):
         return None
-    results_dir = Path(job.run_directory) / "results"
-    for filename in ("result_record.json", "results.json"):
-        path = results_dir / filename
-        if not path.exists():
-            continue
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            return JobStatus(payload["status"])
-        except Exception:
-            continue
-    return None
 
 
 def _refresh_external_job(job: Job, *, registry_path: Path | None) -> None:
@@ -401,7 +469,9 @@ def _parse_schrodinger_status(output: str) -> JobStatus | None:
         return JobStatus.PENDING
     if re.search(r"\b(CANCELLED|CANCELED|STOPPED)\b", upper_text):
         return JobStatus.CANCELLED
-    if re.search(r"\b(?:STATUS|STATE)\b\s*[:=]\s*\b(FAILED|ERROR|KILLED|CRASHED|ABORTED)\b", upper_text):
+    if re.search(
+        r"\b(?:STATUS|STATE)\b\s*[:=]\s*\b(FAILED|ERROR|KILLED|CRASHED|ABORTED)\b", upper_text
+    ):
         return JobStatus.FAILED
     return None
 

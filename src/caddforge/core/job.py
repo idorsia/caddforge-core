@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-import json
 from pathlib import Path
 from typing import Any, Optional
+
+from .filesystem import atomic_write_json
 
 
 class JobStatus(str, Enum):
@@ -80,10 +81,12 @@ class Job:
             backend=data["backend"],
             status=JobStatus(data["status"]),
             created_at=datetime.fromisoformat(data["created_at"]),
-            started_at=datetime.fromisoformat(data["started_at"]) if data.get("started_at") else None,
-            finished_at=datetime.fromisoformat(data["finished_at"])
-            if data.get("finished_at")
-            else None,
+            started_at=(
+                datetime.fromisoformat(data["started_at"]) if data.get("started_at") else None
+            ),
+            finished_at=(
+                datetime.fromisoformat(data["finished_at"]) if data.get("finished_at") else None
+            ),
             run_directory=Path(data["run_directory"]) if data.get("run_directory") else None,
             metadata=data.get("metadata", {}),
         )
@@ -94,6 +97,4 @@ class Job:
         Args:
             path: Target metadata JSON file path.
         """
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as file:
-            json.dump(self.to_metadata_dict(), file, indent=2)
+        atomic_write_json(path, self.to_metadata_dict())

@@ -122,15 +122,16 @@ def test_slurm_submit_writes_payload_and_records_registry(monkeypatch, tmp_path:
         'SLURM_TMPDIR="${SCRATCH_BASE:-/tmp}/slurm_${USER:-unknown}_${SLURM_JOB_ID:-manual_$$}"'
     )
     assert expected_tmpdir in script_text
-    assert 'cleanup() { rm -rf "$SLURM_TMPDIR" 2>/dev/null || true; }' in script_text
+    assert 'if [[ ! -f "$SLURM_TMPDIR/.caddforge-retain" ]]' in script_text
+    assert 'rm -rf "$SLURM_TMPDIR" 2>/dev/null || true' in script_text
 
     recorded = get_job(job.id, registry_path=backend.registry_path)
     assert recorded is not None
     assert recorded.backend == "slurm"
     assert recorded.run_directory == job.run_directory
 
-    metadata = json.loads((job.run_directory / "metadata.json").read_text())
-    assert metadata["metadata"]["slurm_job_id"] == "45678"
+    metadata = json.loads((job.run_directory / "execution_handle.json").read_text())
+    assert metadata["slurm_job_id"] == "45678"
 
 
 def test_slurm_query_status_maps_states(monkeypatch, tmp_path: Path) -> None:
@@ -517,9 +518,7 @@ def test_slurm_runner_ignores_workflow_registry_writes(tmp_path: Path) -> None:
     assert recorded.status == JobStatus.PENDING
 
 
-def test_slurm_runner_continues_when_registry_update_fails(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_slurm_runner_continues_when_registry_update_fails(monkeypatch, tmp_path: Path) -> None:
     """Registry write failures inside a Slurm payload must not abort the payload."""
     run_dir = tmp_path / "run_dir"
     run_dir.mkdir(parents=True, exist_ok=True)

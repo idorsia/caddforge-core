@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-import hashlib
+from dataclasses import dataclass, field, replace
 import logging
 import os
 from pathlib import Path
@@ -11,6 +10,8 @@ import shutil
 import threading
 from typing import Iterable
 from uuid import uuid4
+
+from .filesystem import copy_verified, file_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,8 @@ class ArtifactCopy:
     destination: Path
     group_id: str | None = None
     error: str | None = None
+    depends_on: tuple[Path, ...] = ()
+    generation: str = field(default_factory=lambda: uuid4().hex, compare=False)
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ class ArtifactSyncQueue:
         self._accepting = True
         self._stopping = False
         self._final_report: ArtifactSyncReport | None = None
+        self._owned_sources: set[Path] = set()
+        self._in_flight: set[Path] = set()
 
     def __enter__(self) -> "ArtifactSyncQueue":
         self.start()
@@ -86,31 +91,117 @@ class ArtifactSyncQueue:
         files: Iterable[tuple[Path, Path]],
         *,
         group_id: str | None = None,
+        depends_on: Iterable[Path] = (),
+        replace_pending: bool = False,
     ) -> None:
-        """Queue immutable source files for asynchronous copy-back."""
+        """Queue immutable sources, optionally after other destination paths.
+
+        ``replace_pending`` permits newer immutable snapshots to supersede a
+        destination's previous snapshot. Producers must never mutate queued
+        sources. Dependencies must be registered before their dependants.
+        """
+        dependencies = tuple(Path(os.path.abspath(p)) for p in depends_on)
         copies: list[ArtifactCopy] = []
         for raw_source, raw_destination in files:
             source = Path(raw_source).resolve()
-            destination = Path(raw_destination).resolve()
+            # Destination resolution must not access an unavailable share in
+            # the producer thread. All destination I/O belongs to the worker.
+            destination = Path(os.path.abspath(raw_destination))
             if not source.is_file():
                 raise ValueError(f"Artifact source is not a file: {source}")
-            copies.append(ArtifactCopy(source, destination, group_id))
+            if destination in dependencies:
+                raise ValueError("An artifact cannot depend on itself")
+            copies.append(ArtifactCopy(source, destination, group_id, depends_on=dependencies))
 
         self.start()
         with self._condition:
             if not self._accepting:
-                raise RuntimeError("Cannot enqueue files after artifact sync finalization has started")
+                raise RuntimeError(
+                    "Cannot enqueue files after artifact sync finalization has started"
+                )
+            if any(path not in self._pending and path not in self._copied for path in dependencies):
+                raise ValueError("Artifact dependencies must be registered first")
+            updates: dict[Path, ArtifactCopy] = {}
             for copy in copies:
                 existing = self._pending.get(copy.destination) or self._copied.get(copy.destination)
                 if existing is not None:
-                    if existing.source != copy.source or existing.group_id != copy.group_id:
+                    same = (existing.source, existing.group_id, existing.depends_on) == (
+                        copy.source,
+                        copy.group_id,
+                        copy.depends_on,
+                    )
+                    if same:
+                        continue
+                    if not replace_pending:
                         raise ValueError(
-                            "Conflicting artifact destination registration: "
-                            f"{copy.destination}"
+                            f"Conflicting artifact destination registration: {copy.destination}"
                         )
-                    continue
-                self._pending[copy.destination] = copy
+                updates[copy.destination] = copy
+            visiting: set[Path] = set()
+            visited: set[Path] = set()
+
+            def visit(path: Path) -> None:
+                if path in visiting:
+                    raise ValueError("Artifact dependency cycle")
+                if path in visited:
+                    return
+                node = updates.get(path) or self._pending.get(path)
+                if node is None:
+                    return
+                visiting.add(path)
+                for dependency in node.depends_on:
+                    visit(dependency)
+                visiting.remove(path)
+                visited.add(path)
+
+            for path in updates:
+                visit(path)
+            for path, copy in updates.items():
+                self._copied.pop(path, None)
+                self._pending[path] = copy
             self._condition.notify_all()
+
+    def enqueue_snapshot(
+        self,
+        source: Path,
+        destination: Path,
+        *,
+        snapshot_directory: Path,
+        depends_on: Iterable[Path] = (),
+    ) -> None:
+        """Own an immutable local snapshot until copied or safely superseded.
+
+        Only local snapshot I/O occurs in the producer. The worker removes
+        acknowledged/superseded snapshots after any in-flight copy completes.
+        Pending snapshots remain available for recovery after finalization.
+        """
+        snapshot = snapshot_directory / uuid4().hex / source.name
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, snapshot)
+        snapshot = snapshot.resolve()
+        with self._condition:
+            self._owned_sources.add(snapshot)
+            try:
+                self.enqueue_files(
+                    [(snapshot, destination)], depends_on=depends_on, replace_pending=True
+                )
+            except Exception:
+                self._owned_sources.discard(snapshot)
+                snapshot.unlink(missing_ok=True)
+                snapshot.parent.rmdir()
+                raise
+
+    def _cleanup_snapshots(self) -> None:
+        with self._condition:
+            retained = {copy.source for copy in self._pending.values()} | self._in_flight
+            disposable = self._owned_sources - retained
+            self._owned_sources.difference_update(disposable)
+        for source in disposable:
+            try:
+                source.unlink(missing_ok=True)
+                source.parent.rmdir()
+            except OSError:
+                logger.debug("Unable to remove acknowledged snapshot %s", source, exc_info=True)
 
     def finalize(self) -> ArtifactSyncReport:
         """Stop retrying, make one final copy pass, and return queue state."""
@@ -125,11 +216,17 @@ class ArtifactSyncQueue:
 
             if thread is not None:
                 thread.join()
+            # Dependencies are registered first, so one ordered pass can also
+            # flush arbitrarily deep dependency chains after the worker exits.
             self._copy_pending_once()
 
             with self._condition:
-                copied = tuple(sorted(self._copied.values(), key=lambda item: str(item.destination)))
-                pending = tuple(sorted(self._pending.values(), key=lambda item: str(item.destination)))
+                copied = tuple(
+                    sorted(self._copied.values(), key=lambda item: str(item.destination))
+                )
+                pending = tuple(
+                    sorted(self._pending.values(), key=lambda item: str(item.destination))
+                )
                 self._final_report = ArtifactSyncReport(copied=copied, pending=pending)
                 self._thread = None
                 return self._final_report
@@ -150,59 +247,62 @@ class ArtifactSyncQueue:
     def _copy_pending_once(self) -> None:
         with self._condition:
             snapshot = tuple(self._pending.values())
-        for copy in snapshot:
-            try:
-                self._copy_atomically(copy.source, copy.destination)
-            except Exception as exc:  # noqa: BLE001 - retrying is the contract
-                logger.warning(
-                    "Artifact copy failed for %s -> %s; it remains queued",
-                    copy.source,
-                    copy.destination,
-                    exc_info=True,
-                )
+        while snapshot:
+            deferred = []
+            progressed = False
+            for copy in snapshot:
                 with self._condition:
                     current = self._pending.get(copy.destination)
-                    if current is not None and current.source == copy.source:
-                        self._pending[copy.destination] = replace(current, error=str(exc))
-                continue
+                    if current is None or current.generation != copy.generation:
+                        continue
+                    if any(path not in self._copied for path in copy.depends_on):
+                        deferred.append(copy)
+                        continue
+                try:
+                    with self._condition:
+                        self._in_flight.add(copy.source)
+                    self._copy_atomically(copy.source, copy.destination)
+                except Exception as exc:  # noqa: BLE001 - retrying is the contract
+                    logger.warning(
+                        "Artifact copy failed for %s -> %s; it remains queued",
+                        copy.source,
+                        copy.destination,
+                        exc_info=True,
+                    )
+                    with self._condition:
+                        current = self._pending.get(copy.destination)
+                        if current is not None and current.generation == copy.generation:
+                            self._pending[copy.destination] = replace(current, error=str(exc))
+                    continue
+                finally:
+                    with self._condition:
+                        self._in_flight.discard(copy.source)
 
-            with self._condition:
-                current = self._pending.get(copy.destination)
-                if current is not None and current.source == copy.source:
-                    completed = replace(current, error=None)
-                    self._pending.pop(copy.destination, None)
-                    self._copied[copy.destination] = completed
+                with self._condition:
+                    current = self._pending.get(copy.destination)
+                    if current is not None and current.generation == copy.generation:
+                        completed = replace(current, error=None)
+                        self._pending.pop(copy.destination, None)
+                        self._copied[copy.destination] = completed
+                        progressed = True
+            if not progressed:
+                break
+            snapshot = tuple(deferred)
+        self._cleanup_snapshots()
 
     @staticmethod
     def _copy_atomically(source: Path, destination: Path) -> None:
-        if source == destination:
-            return
-        if destination.is_file() and ArtifactSyncQueue._files_match(source, destination):
-            return
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.parent / (
-            f".{destination.name}.caddforge-sync-{uuid4().hex}.tmp"
-        )
-        try:
-            shutil.copyfile(source, temporary)
-            if temporary.stat().st_size != source.stat().st_size:
-                raise OSError(
-                    f"Copied artifact size mismatch for {source} -> {destination}"
-                )
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        # Compatibility shim for callers overriding the original queue copier.
+        copy_verified(source, destination)
+
+    @property
+    def report(self) -> ArtifactSyncReport:
+        """Return a thread-safe snapshot without stopping retries."""
+        with self._condition:
+            return ArtifactSyncReport(tuple(self._copied.values()), tuple(self._pending.values()))
 
     @staticmethod
     def _files_match(source: Path, destination: Path) -> bool:
-        if source.stat().st_size != destination.stat().st_size:
-            return False
-
-        def digest(path: Path) -> bytes:
-            hasher = hashlib.sha256()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    hasher.update(chunk)
-            return hasher.digest()
-
-        return digest(source) == digest(destination)
+        return source.stat().st_size == destination.stat().st_size and file_sha256(
+            source
+        ) == file_sha256(destination)

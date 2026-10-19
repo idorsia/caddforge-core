@@ -51,6 +51,35 @@ class Backend(ABC):
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support shell-command jobs.")
 
+    def submit_dependent(
+        self,
+        job: Job,
+        run_callable: Callable[[Job], Result],
+        dependencies: tuple[JobHandle, ...] = (),
+        *,
+        require_success: bool = True,
+    ) -> JobHandle:
+        """Submit with backend-owned dependency semantics when supported."""
+        if dependencies:
+            raise NotImplementedError(f"{type(self).__name__} does not support queued dependencies")
+        return self.submit(job, run_callable)
+
+    def restore_handle(self, job: Job) -> JobHandle | None:
+        """Restore an execution handle from durable job evidence."""
+        raise NotImplementedError(f"{type(self).__name__} cannot restore execution handles")
+
+    def observe_status(self, job: Job) -> JobStatus | None:
+        """Return observed state, preserving uncertainty as None."""
+        handle = self.restore_handle(job)
+        return self.query_status(handle) if handle is not None else None
+
+    def cancel_job(self, job: Job) -> None:
+        """Cancel through the backend's durable handle implementation."""
+        handle = self.restore_handle(job)
+        if handle is None:
+            raise RuntimeError(f"No execution handle for job {job.id}")
+        self.cancel(handle)
+
     @abstractmethod
     def query_status(self, handle: JobHandle) -> JobStatus:
         """Return current status of a submitted job.

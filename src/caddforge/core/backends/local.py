@@ -9,6 +9,17 @@ from typing import Callable, Iterable
 import os
 import subprocess
 import sys
+import socket
+import signal
+
+from ..execution_state import (
+    begin_attempt,
+    restore_handle,
+    save_handle,
+    process_start_ticks,
+    local_process_alive,
+)
+from ..lifecycle import execute_job
 
 from ..backend import Backend, JobHandle
 from ..job import Job, JobStatus
@@ -86,43 +97,17 @@ class LocalBackend(Backend):
         results_dir = run_dir / "results"
         results_dir.mkdir(parents=True, exist_ok=True)
 
-        job.started_at = datetime.now().astimezone()
-        job.status = JobStatus.RUNNING
-        self._statuses[job.id] = JobStatus.RUNNING
-        job.save_metadata(run_dir / "metadata.json")
-        record_job(job, registry_path=self.registry_path)
-
+        job.backend = self.name
+        begin_attempt(job)
         with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open(
             "w", encoding="utf-8"
         ) as stderr_file, redirect_stdout(stdout_file), redirect_stderr(stderr_file):
             try:
-                result = invoke_workflow_callable(run_callable, job, local_runtime_context(job))
-                job.status = result.status
-                result.save(results_dir / "results.json")
-            except Exception as exc:
-                job.status = JobStatus.FAILED
-                Result(
-                    job_id=job.id,
-                    tool_name=job.tool_name,
-                    status=JobStatus.FAILED,
-                    metrics={},
-                    paths={},
-                    extra={"error": str(exc)},
-                ).save(results_dir / "results.json")
-                raise
-            finally:
-                job.finished_at = datetime.now().astimezone()
-                self._statuses[job.id] = job.status
-                job.save_metadata(run_dir / "metadata.json")
-                update_status(
-                    job.id,
-                    job.status,
-                    finished_at=job.finished_at,
-                    registry_path=self.registry_path,
+                execute_job(
+                    job, run_callable, local_runtime_context(job), registry_path=self.registry_path
                 )
-                record_job(job, registry_path=self.registry_path)
-                if should_auto_export_results(job):
-                    export_results(job)
+            finally:
+                self._statuses[job.id] = job.status
 
         return handle
 
@@ -174,7 +159,9 @@ class LocalBackend(Backend):
             extra={"commands": command_list},
         ).save(results_dir / "results.json")
         job.save_metadata(run_dir / "metadata.json")
-        update_status(job.id, job.status, finished_at=job.finished_at, registry_path=self.registry_path)
+        update_status(
+            job.id, job.status, finished_at=job.finished_at, registry_path=self.registry_path
+        )
         record_job(job, registry_path=self.registry_path)
         if should_auto_export_results(job):
             export_results(job)
@@ -205,11 +192,39 @@ class LocalBackend(Backend):
         Raises:
             NotImplementedError: If the job is not tracked as async.
         """
-        if handle.job_id not in self._processes:
-            raise NotImplementedError("LocalBackend does not support cancellation for sync jobs.")
-        proc = self._processes[handle.job_id]
-        proc.terminate()
-        proc.wait(timeout=10)
+        pid = getattr(handle, "pid", None)
+        if pid is None:
+            raise NotImplementedError("LocalBackend does not support cancellation for sync jobs")
+        try:
+            os.killpg(int(pid), signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        if handle.job_id in self._processes:
+            self._processes[handle.job_id].wait(timeout=10)
+
+    def restore_handle(self, job: Job) -> LocalJobHandle | None:
+        restore_handle(job)
+        pid = job.metadata.get("local_pid")
+        return LocalJobHandle(job.id, int(pid)) if pid else None
+
+    def observe_status(self, job: Job) -> JobStatus | None:
+        alive = local_process_alive(job)
+        if alive is None:
+            return None
+        if alive:
+            return JobStatus.RUNNING
+        return (
+            job.status
+            if job.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+            else JobStatus.FAILED
+        )
+
+    def cancel_job(self, job: Job) -> None:
+        alive = local_process_alive(job)
+        if alive is None:
+            raise RuntimeError(f"Cannot verify local process identity for {job.id}")
+        if alive:
+            super().cancel_job(job)
 
     def _prepare_run_directory(self, job: Job) -> Path:
         """Determine and create the run directory for a job.
@@ -252,6 +267,8 @@ class LocalBackend(Backend):
         except Exception:  # pragma: no cover
             import pickle  # type: ignore
 
+        job.backend = self.name
+        begin_attempt(job)
         payload = {
             "job": job.to_metadata_dict(),
             "run_callable": run_callable,
@@ -261,7 +278,6 @@ class LocalBackend(Backend):
             pickle.dump(payload, handle)
 
         job.status = JobStatus.PENDING
-        job.metadata["local_pid"] = None
         job.save_metadata(run_dir / "metadata.json")
         record_job(job, registry_path=self.registry_path)
 
@@ -282,8 +298,14 @@ class LocalBackend(Backend):
                 text=True,
                 start_new_session=True,
             )
-        job.metadata["local_pid"] = proc.pid
-        job.save_metadata(run_dir / "metadata.json")
+        save_handle(
+            job,
+            local_pid=proc.pid,
+            execution_host=socket.gethostname(),
+            local_start_ticks=process_start_ticks(proc.pid),
+        )
+        # The worker owns lifecycle metadata after launch; never overwrite it
+        # with this submitter's earlier PENDING snapshot.
         record_job(job, registry_path=self.registry_path)
         handle = LocalJobHandle(job.id, pid=proc.pid)
         self._processes[job.id] = proc

@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from .job import Job
+from .filesystem import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +85,7 @@ def export_results(job: Job, *, submission_cwd_fallback: Path | str | None = Non
     try:
         shutil.copytree(results_dir, target)
         _copy_run_logs(run_dir, target)
-        marker.write_text(
-            f'{{"exported_to": "{target}", "exported_at": "{_now_iso()}"}}',
-            encoding="utf-8",
-        )
+        atomic_write_json(marker, {"exported_to": str(target), "exported_at": _now_iso()})
         if metadata_path.exists():
             try:
                 data = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -95,7 +93,7 @@ def export_results(job: Job, *, submission_cwd_fallback: Path | str | None = Non
                 meta["results_exported"] = True
                 meta["results_export_path"] = str(target)
                 data["metadata"] = meta
-                metadata_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                atomic_write_json(metadata_path, data)
             except Exception:
                 logger.debug("Failed to update metadata.json after export.", exc_info=True)
     except Exception as exc:
@@ -123,9 +121,11 @@ def export_results(job: Job, *, submission_cwd_fallback: Path | str | None = Non
                         meta["results_exported"] = True
                         meta["results_export_path"] = str(target)
                         data["metadata"] = meta
-                        metadata_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                        atomic_write_json(metadata_path, data)
                     except Exception:
-                        logger.debug("Failed to update metadata.json after fallback export.", exc_info=True)
+                        logger.debug(
+                            "Failed to update metadata.json after fallback export.", exc_info=True
+                        )
                 return target
             except Exception:
                 logger.exception("Failed fallback export to %s", target)

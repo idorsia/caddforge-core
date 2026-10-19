@@ -1,0 +1,379 @@
+"""Dependent execution, failure reduction and scheduler submission ordering."""
+
+from pathlib import Path
+from dataclasses import dataclass
+import json
+
+import pytest
+
+from caddforge.config import BaseConfig
+from caddforge.core import Job, JobStatus, Result
+from caddforge.core.task_graph import Task, TaskRunner, submit_task_graph, read_task_result
+from caddforge.core.backends.local import LocalBackend
+from caddforge.core.backends.slurm import SlurmBackend, SlurmJobHandle
+from caddforge.core.execution_state import save_handle
+from caddforge.core.lifecycle import persist_result
+
+
+@dataclass
+class DummyRun:
+    fail: bool
+
+    def __call__(self, job):
+        return Result(
+            job.id,
+            "dummy",
+            JobStatus.FAILED if self.fail and job.id == "pilot" else JobStatus.COMPLETED,
+        )
+
+
+@dataclass
+class DummyReduce:
+    replicas: list
+
+    def __call__(self, job):
+        results = [read_task_result(child) for child in self.replicas]
+        status = (
+            JobStatus.COMPLETED
+            if all(r and r.status == JobStatus.COMPLETED for r in results)
+            else JobStatus.FAILED
+        )
+        return Result(job.id, "dummy", status, metrics={"reduced": 1})
+
+
+def graph(tmp_path, fail=False, backend="local"):
+    cfg = BaseConfig(registry_path=tmp_path / "registry.sqlite", backend=backend)
+    pilot = Job(id="pilot", tool_name="dummy", run_directory=tmp_path / "pilot")
+    replicas = [
+        Job(id=f"replica-{i}", tool_name="dummy", run_directory=tmp_path / f"r{i}")
+        for i in range(3)
+    ]
+    root = Job(id="parent", tool_name="dummy", backend=backend, run_directory=tmp_path / "parent")
+    run, reduce = DummyRun(fail), DummyReduce(replicas)
+    tasks = [Task(pilot, cfg, run), *[Task(j, cfg, run, dependencies=(pilot,)) for j in replicas]]
+    final = Task(root, cfg, reduce, dependencies=tuple([pilot, *replicas]), require_success=False)
+    return root, tasks, final
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_graph_reduces_success_and_failed_pilot(tmp_path, fail):
+    root, tasks, final = graph(tmp_path, fail)
+    submit_task_graph(root, tasks, final)
+    result = read_task_result(root)
+    assert result.status == (JobStatus.FAILED if fail else JobStatus.COMPLETED)
+    assert result.metrics["reduced"] == 1
+    assert len(root.metadata["child_job_ids"]) == 4
+    assert all((Path(t.job.run_directory) / "metadata.json").exists() for t in tasks)
+
+
+def test_slurm_submits_all_nodes_with_native_dependencies(tmp_path, monkeypatch):
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    calls = []
+
+    class Backend(SlurmBackend):
+        def submit(self, job, run):
+            calls.append((job.id, list(self.sbatch_options)))
+            save_handle(job, slurm_job_id=str(len(calls)))
+            return SlurmJobHandle(job.id, str(len(calls)))
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+    submit_task_graph(root, tasks, final)
+    assert [c[0] for c in calls] == ["pilot", "replica-0", "replica-1", "replica-2", "parent"]
+    assert all("--dependency=afterok:1" in c[1] for c in calls[1:4])
+    assert "--dependency=afterany:1:2:3:4" in calls[4][1]
+    assert "--kill-on-invalid-dep=yes" in calls[1][1]
+
+
+def test_refuses_unsatisfied_or_cyclic_graph(tmp_path):
+    root, tasks, final = graph(tmp_path)
+    with pytest.raises(ValueError, match="topologically"):
+        submit_task_graph(root, list(reversed(tasks)), final)
+
+
+def test_task_failure_preserves_canonical_scientific_result(tmp_path):
+    root, tasks, final = graph(tmp_path, fail=True)
+    LocalBackend(registry_path=final.config.registry_path).submit(
+        tasks[0].job, TaskRunner(tasks[0])
+    )
+    assert read_task_result(tasks[0].job).status == JobStatus.FAILED
+
+
+def test_detached_coordinator_finishes_without_status_side_effects(tmp_path, monkeypatch):
+    import os
+    import time
+
+    monkeypatch.setenv(
+        "PYTHONPATH", str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    )
+    root, tasks, final = graph(tmp_path)
+    submit_task_graph(root, tasks, final, local_async=True)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        result = read_task_result(root)
+        if result is not None:
+            break
+        time.sleep(0.05)
+    assert result is not None and result.status == JobStatus.COMPLETED
+    assert all(read_task_result(t.job).status == JobStatus.COMPLETED for t in tasks)
+
+
+def test_resume_archives_failures_and_reuses_completed_jobs(tmp_path):
+    root, tasks, final = graph(tmp_path, fail=True)
+    submit_task_graph(root, tasks, final)
+    completed_pilot = Result(tasks[0].job.id, "dummy", JobStatus.COMPLETED)
+    persist_result(tasks[0].job, completed_pilot, registry_path=final.config.registry_path)
+    for task in tasks[1:]:
+        task.run = lambda job: Result(job.id, "dummy", JobStatus.COMPLETED)
+    submit_task_graph(root, tasks, final)
+    assert read_task_result(root).status == JobStatus.COMPLETED
+    assert list((tmp_path / "parent/results/attempts").glob("*/results.json"))
+
+
+def test_slurm_live_graph_is_not_duplicated(tmp_path, monkeypatch):
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    root.metadata["slurm_job_id"] = "42"
+
+    class Backend(SlurmBackend):
+        def observe_status(self, job):
+            return JobStatus.PENDING
+
+        def submit(self, *a, **k):
+            pytest.fail("duplicate live submission")
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+    assert submit_task_graph(root, tasks, final) is root
+
+
+def test_incomplete_terminal_dependencies_are_rejected(tmp_path):
+    root, tasks, final = graph(tmp_path)
+    final.dependencies = (tasks[0].job,)
+    with pytest.raises(ValueError, match="every child"):
+        submit_task_graph(root, tasks, final)
+
+
+def test_local_success_only_finalizer_obeys_failed_dependencies(tmp_path):
+    root, tasks, final = graph(tmp_path, fail=True)
+    final.require_success = True
+    submit_task_graph(root, tasks, final)
+    result = read_task_result(root)
+    assert result.status == JobStatus.FAILED
+    assert "reduced" not in result.metrics
+    assert result.extra["blocked_by"] == "pilot"
+
+
+def test_uncertain_scheduler_state_does_not_resubmit(tmp_path, monkeypatch):
+    from caddforge.core.execution_state import ExecutionUncertainError
+
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    root.metadata["slurm_job_id"] = "42"
+
+    class Backend(SlurmBackend):
+        def observe_status(self, job):
+            return None
+
+        def submit(self, *args, **kwargs):
+            pytest.fail("uncertain execution must not be duplicated")
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+    with pytest.raises(ExecutionUncertainError, match="still active"):
+        submit_task_graph(root, tasks, final)
+
+
+def test_concurrent_submit_is_serialized(tmp_path, monkeypatch):
+    import threading
+    from caddforge.core.execution_state import ExecutionUncertainError
+
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    entered, release = threading.Event(), threading.Event()
+    calls, errors = [], []
+
+    class Backend(SlurmBackend):
+        def submit(self, job, run):
+            if job.id == "pilot":
+                entered.set()
+                assert release.wait(5)
+            calls.append(job.id)
+            save_handle(job, slurm_job_id=str(len(calls)))
+            return SlurmJobHandle(job.id, str(len(calls)))
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+
+    def first():
+        try:
+            submit_task_graph(root, tasks, final)
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        other, other_tasks, other_final = graph(tmp_path, backend="slurm")
+        with pytest.raises(ExecutionUncertainError, match="in progress"):
+            submit_task_graph(other, other_tasks, other_final)
+    finally:
+        release.set()
+        thread.join(5)
+    assert not errors
+    assert calls == ["pilot", "replica-0", "replica-1", "replica-2", "parent"]
+
+
+def test_lost_submission_acknowledgement_blocks_automatic_retry(tmp_path, monkeypatch):
+    from caddforge.core.execution_state import ExecutionUncertainError, set_phase
+
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    calls = []
+
+    class Backend(SlurmBackend):
+        def submit(self, job, run):
+            calls.append(job.id)
+            set_phase(job, "submitting")
+            raise OSError("connection lost after submission")
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+    with pytest.raises(ExecutionUncertainError, match="acknowledgement"):
+        submit_task_graph(root, tasks, final)
+    with pytest.raises(ExecutionUncertainError, match="acknowledged handle"):
+        submit_task_graph(root, tasks, final)
+    assert calls == ["pilot"]
+
+
+def test_graph_cancellation_restores_handles_missing_from_metadata(tmp_path, monkeypatch):
+    from caddforge.core.task_graph import cancel_task_graph
+
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    cancelled = []
+
+    class Backend(SlurmBackend):
+        def submit(self, job, run):
+            save_handle(job, slurm_job_id=job.id)
+            return SlurmJobHandle(job.id, job.id)
+
+        def cancel(self, handle):
+            cancelled.append(handle.slurm_job_id)
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+    submit_task_graph(root, tasks, final)
+    for task in [*tasks, final]:
+        task.job.metadata.pop("slurm_job_id", None)
+        task.job.save_metadata(Path(task.job.run_directory) / "metadata.json")
+    cancel_task_graph(root, final.config)
+    assert cancelled == ["parent", "pilot", "replica-0", "replica-1", "replica-2"]
+    assert root.status == JobStatus.CANCELLED
+
+
+def test_dead_coordinator_status_does_not_remain_running(tmp_path):
+    from caddforge.core.execution_state import begin_attempt, set_phase
+    from caddforge.core.status_refresh import refresh_job_status
+
+    root, tasks, final = graph(tmp_path)
+    root.metadata["job_kind"] = "execution_graph"
+    begin_attempt(root)
+    save_handle(root, local_pid=999999999)
+    root.status = JobStatus.RUNNING
+    set_phase(root, "running")
+    root.save_metadata(Path(root.run_directory) / "metadata.json")
+    refresh_job_status(root, registry_path=final.config.registry_path)
+    assert root.status == JobStatus.FAILED
+
+
+def test_known_submission_failure_blocks_dependants_and_preserves_finalizer(tmp_path, monkeypatch):
+    from caddforge.core.execution_state import set_phase
+
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    submitted = []
+
+    class Backend(SlurmBackend):
+        def submit(self, job, run):
+            submitted.append(job.id)
+            if job.id == "pilot":
+                set_phase(job, "rejected")
+                raise RuntimeError("submission rejected")
+            save_handle(job, slurm_job_id=job.id)
+            return SlurmJobHandle(job.id, job.id)
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", lambda *a, **k: Backend())
+    submit_task_graph(root, tasks, final)
+    assert submitted == ["pilot", "parent"]
+    assert all(read_task_result(t.job).status == JobStatus.FAILED for t in tasks)
+    assert all(read_task_result(t.job).extra["blocked_by"] == "pilot" for t in tasks[1:])
+
+
+def test_cancelled_attempt_cannot_be_overwritten_by_late_worker(tmp_path):
+    from caddforge.core.execution_state import begin_attempt, set_phase, ExecutionCancelledError
+    from caddforge.core.lifecycle import persist_result
+
+    root, tasks, final = graph(tmp_path)
+    begin_attempt(root)
+    set_phase(root, "cancelled", status="CANCELLED")
+    with pytest.raises(ExecutionCancelledError):
+        persist_result(
+            root,
+            Result(root.id, root.tool_name, JobStatus.COMPLETED),
+            registry_path=final.config.registry_path,
+        )
+    assert read_task_result(root) is None
+
+
+def test_explicit_reconciliation_allows_retry_of_confirmed_absent_submission(tmp_path):
+    from caddforge.core.execution_state import (
+        begin_attempt,
+        set_phase,
+        reconcile_submission,
+        read_state,
+    )
+
+    root, tasks, final = graph(tmp_path)
+    begin_attempt(root)
+    previous = root.metadata["attempt_id"]
+    set_phase(root, "uncertain")
+    reconcile_submission(root, confirmed_absent=True)
+    submit_task_graph(root, tasks, final)
+    assert read_task_result(root).status == JobStatus.COMPLETED
+    assert root.metadata["attempt_id"] != previous
+
+
+@dataclass
+class SlowRun:
+    def __call__(self, job):
+        import time
+
+        (Path(job.run_directory) / "started").write_text("running")
+        time.sleep(30)
+        return Result(job.id, job.tool_name, JobStatus.COMPLETED)
+
+
+def test_detached_graph_cancellation_stops_its_process_group(tmp_path, monkeypatch):
+    import os
+    import signal
+    import time
+    from caddforge.core.execution_state import local_process_alive
+    from caddforge.core.task_graph import cancel_task_graph
+    from caddforge.core.status_refresh import refresh_job_status
+
+    monkeypatch.setenv(
+        "PYTHONPATH", str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    )
+    root, tasks, final = graph(tmp_path)
+    tasks[0].run = SlowRun()
+    submit_task_graph(root, tasks, final, local_async=True)
+    pid = root.metadata["local_pid"]
+    try:
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "pilot/started").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (tmp_path / "pilot/started").exists()
+        cancel_task_graph(root, final.config)
+        deadline = time.monotonic() + 5
+        while local_process_alive(root) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert local_process_alive(root) is False
+        refresh_job_status(root, registry_path=final.config.registry_path)
+        assert root.status == JobStatus.CANCELLED
+    finally:
+        if local_process_alive(root):
+            os.killpg(pid, signal.SIGKILL)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
