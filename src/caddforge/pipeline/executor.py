@@ -1070,19 +1070,9 @@ def _infer_artifact_kind(path: Path) -> ArtifactKind:
 
 
 def _paths_from_csv_column(path: Path, column: str) -> list[Path]:
-    if path.suffix.lower() != ".csv":
-        raise ValueError(f"Path collection output requires a CSV manifest: {path}")
-    paths: list[Path] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None or column not in reader.fieldnames:
-            raise ValueError(f"Path collection manifest {path} does not contain column '{column}'.")
-        for row in reader:
-            value = str(row.get(column, "")).strip()
-            if value:
-                candidate = Path(value)
-                paths.append(candidate if candidate.is_absolute() else (path.parent / candidate).resolve())
-    return paths
+    from caddforge.core.artifacts import iter_manifest_paths
+
+    return list(iter_manifest_paths(path, column))
 
 
 def _artifact_value_for_config(

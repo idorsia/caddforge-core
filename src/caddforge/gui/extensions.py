@@ -9,6 +9,8 @@ from importlib import metadata
 from importlib.metadata import EntryPoint
 from typing import Any, Iterable, List, Protocol
 
+from .tools import GuiToolSpec
+
 
 @dataclass(frozen=True)
 class GuiRemoteModule:
@@ -101,6 +103,7 @@ class GuiExtensionSpec:
     frontend_dir: str | None
     remote_entry: str | None
     plugin: GuiExtension
+    tools: tuple[GuiToolSpec, ...] = ()
 
 
 def _iter_gui_entry_points() -> Iterable[EntryPoint]:
@@ -178,6 +181,7 @@ def discover_gui_extensions() -> list[GuiExtensionSpec]:
                 frontend_dir=getattr(plugin_obj, "frontend_dir", None),
                 remote_entry=getattr(plugin_obj, "remote_entry", None),
                 plugin=plugin_obj,
+                tools=tuple(getattr(plugin_obj, "tools", ()) or ()),
             )
         except AttributeError as exc:
             raise ValueError("GUI extension is missing required attributes.") from exc

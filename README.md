@@ -729,7 +729,11 @@ use `enqueue_snapshot(source, destination, snapshot_directory=...)`: the queue o
 local snapshots and removes acknowledged or superseded copies after in-flight transfers finish.
 Unresolved snapshots remain available for recovery. Explicit `replace_pending=True` registrations
 are also supported; never mutate queued sources. Dependencies are validated for cycles and copies
-are identified by registration generation. `report` provides current queue state without stopping retries;
+are identified by registration generation. An optional `on_published(ArtifactCopy)` callback runs
+in the sync worker after each verified atomic publication, before removing its source snapshot.
+Use idempotent callbacks for tool retention policies, checking the exact published journal and
+preserving any newer producer files. Callback failures are logged and do not undo publication.
+`report` provides current queue state without stopping retries;
 `finalize()` returns any files still pending after its final copy pass. A workflow must check
 that report and the final log-sync report before reporting success, retain recoverable scratch
 on unresolved failures, and persist a local recovery record. These helpers handle copy errors;
@@ -824,11 +828,41 @@ Workers can use `caddforge.core.job_logs.worker_logging` for UTC timestamps, eve
 quiet-stage heartbeats. `caddforge.core.progress.StageProgress` supplies rate-limited progress,
 measured rates and stage-local ETA estimates, with an optional structured-snapshot callback.
 An ETA excludes scheduler wait and later stages; convergence-driven work may not have an ETA.
+For an external engine, `StageProgress.update(current, measured_elapsed_seconds=...)`
+uses its measured stage time rather than subprocess startup or polling latency. Set
+`initial` to its resumed-work baseline. Optional `measurement_timeout_seconds` and
+`measurement_age_seconds` suppress an estimate when engine measurements stop arriving;
+heartbeats and duplicate counters do not refresh it. Without these options, existing
+stage timing is unchanged. `engine_progress.EngineTelemetry` and `EngineProgressReader`
+provide bounded, invocation-scoped local sidecars that adapt scientific counters into
+the same canonical GUI/CLI records. Partial records, stale invocations and malformed
+counters cannot advance progress. `run_streaming(..., on_poll=..., poll_interval_seconds=1)`
+can consume these sidecars while preserving process results and timeout cleanup;
+observer errors disable monitoring without killing or resubmitting the engine.
 
 Export results manually (copies `results/` back to the submission directory):
 ```bash
 caddforge export <job-id>
 ```
+
+Current source exports use verified content copies without filesystem metadata.
+The first attempt reserves one destination; failures leave an incomplete
+`results_export.json` and retries refresh that destination. Execution-graph tools
+can set parent metadata `results_export_include_children: true` to export declared,
+verified child directories beneath the parent export when it finishes. Such graphs
+disable automatic child exports. `export_index.json` maps child identities to copied
+results/logs, preserving canonical provenance paths. Family refreshes remove only
+obsolete, unmodified files owned by the export inventory, preserving user files.
+
+For continuously updated commit journals, use
+`ArtifactSyncQueue.enqueue_snapshot(..., preserve_pending=True)`: one pending/in-flight
+generation is protected until verified publication and newer updates coalesce into
+one successor. Default snapshot replacement remains unchanged. The queue's optional
+`on_maintenance: Callable[[], bool]` runs at its interval even when idle; return false
+to request another cleanup attempt. Finalization drains queued generations and tries
+incomplete maintenance up to three times with delays capped at one second. Copy
+completion remains distinct from optional maintenance success; tools publish cleanup
+reports/warnings separately. Worker context is propagated for shared job logging.
 
 ---
 
@@ -1100,3 +1134,76 @@ synchronous local execution has no independently cancellable process handle. A l
 coordinator is reported as failed. An independent live local child is preserved until it finishes
 before a replacement coordinator can be submitted. Scientific preparation, calibration and
 reduction policies remain in tools; core has no GaMD-specific scientific dependencies.
+
+### GUI workbench contracts (unreleased source)
+
+`caddforge.gui` exposes `GuiToolSpec`, `GuiFieldGroup`, `GuiResultView`,
+`GuiResultColumn` and `GuiEditorSpec` for host-owned tool setup and analysis. These
+contracts contain no frontend or scientific dependencies. Tools retain their existing
+Pydantic configs, workflows and artifact ports. The GUI owns shared compute controls,
+validation, idempotent submission and job interaction; plugins own science and
+normalized result sources. See the GUI package's tool-authoring guide.
+
+Job preparation uses `default_run_directory` from `caddforge.core.execution`, which
+honors the caller's runs root while a workflow prepares its actual job ID. Shared
+`job_control`, `job_restart`, `job_deletion`, `job_logs` and manifest/SDF streaming helpers keep GUI,
+CLI and pipeline data consistent. Interactive status reconciliation passes
+`allow_legacy_finalizer=False`; legacy aggregation is never triggered by GUI polling.
+The `poses.extract` built-in and molecular views share source-record enumeration,
+including `.sdf.gz` and `.sdfgz` inputs. Path-collection ports resolve their explicitly
+declared manifest columns through `iter_manifest_paths`; a CSV manifest is never
+substituted for one of its molecular structure files.
+
+`job_deletion.plan_job_deletion` previews removal of a terminal job family.
+`delete_workflow_job(job_id, registry_path=..., runs_root=..., delete_files=False)`
+removes those records atomically while keeping files by default. Explicit file
+removal validates ownership and runs-root boundaries, rejects shared directories,
+and quarantines directories before the registry transaction. Record changes or
+rename failures roll back staging; unresolved recursive cleanup returns recovery
+paths containing `deletion_recovery.json`. Active or uncertain tasks block deletion.
+Deleted IDs are retired in a small registry tombstone table so an in-flight status
+refresh cannot recreate them. New calculations and retries must use new job IDs.
+
+Cancellation acknowledgement does not prove native execution has stopped.
+Terminal refresh and deletion use the same backend verification to resolve stale
+monitoring uncertainty; active or unavailable observations remain blocked.
+Queued Slurm jobs cancelled before their worker starts may retain `submitting`
+or `uncertain` attempt phases. A terminal observation of the current acknowledged
+handle resolves these stale phases for deletion. Explicit status refresh closes
+cancelled attempts under the submission lock, preserving their old phase/status
+in `stop_verification` without creating a scientific result. Lost acknowledgements
+without a usable native handle still require explicit submission reconciliation.
+`refresh_job_family_status` includes terminal descendants for an explicit workflow
+refresh without scientific finalization when `allow_legacy_finalizer=False`.
+`child_job_counts(..., include_descendants=True)` aggregates the complete family in
+SQLite for GUI actions, independent of task pagination and legacy parent links.
+
+### Worker logging and progress
+
+Restart input retention uses `copy_verified` and `publish_closed_tree`: files and
+empty directory structure are copied without requiring source timestamps, modes,
+ACLs or extended attributes on shared filesystems. Content/checksum failures still
+fail preparation. `submit_workflow` records callback/config-publication failures
+before backend submission as failed jobs and raises `JobPreparationError`, retaining
+logs and result diagnostics. The GUI can safely retry those acknowledged failures
+with the same intent; it never automatically retries uncertain submissions.
+
+`caddforge.core.reporting` owns `JobReporting`, `reported_workflow`,
+`current_reporter` and `read_progress`. `StageProgress` supports bounded counters,
+resume-local measured ETAs and indeterminate stages. Managed backends establish a
+reporter automatically; workflow decorators reuse it and also support direct Python
+calls. Use `reporter.stage(...)`, `advance(...)`, `tasks(...)` and `register_log(...)`
+to supply scientific facts, keeping backend behavior and log discovery in core.
+
+Activity events append to `worker.log`; version 2 snapshots publish atomically to
+`results/progress.json`. Events identify jobs, execution attempts, sessions and stages.
+`iter_job_log_sources` exposes typed, scoped sources for both CLI and GUI; the older
+`job_log_sources` mapping remains compatible. `run_streaming` writes subprocess output
+live and returns bounded invocation-specific diagnostics. `publish_closed_tree` uses
+the shared artifact queue for verified final publication.
+
+`caddforge logs JOB_ID --follow` includes declared children and engine output, even
+when a submission-only parent is already terminal. Set `--registry-path` when using a
+custom GUI registry. Log following reconciles execution evidence without invoking
+legacy scientific aggregation. Preserve reporting evidence under failed attempts and
+retain allocated scratch when publication cannot be confirmed.

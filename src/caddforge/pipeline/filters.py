@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import csv
-import gzip
 import json
 import operator
 import re
@@ -1355,7 +1354,7 @@ def _extract_sdf_properties(record: str) -> dict[str, str]:
         key = match.group(1).strip()
         index += 1
         values: list[str] = []
-        while index < len(lines) and lines[index].strip():
+        while index < len(lines) and lines[index].strip() and lines[index].strip() != "$$$$":
             values.append(lines[index].strip())
             index += 1
         properties[key] = "\n".join(values)
@@ -1515,20 +1514,15 @@ def _copy_sdf_records(source_path: Path, target_path: Path) -> int:
 
 
 def _iter_sdf_records_from_path(path: Path) -> Iterable[str]:
-    opener = gzip.open if path.name.lower().endswith(".sdfgz") else open
-    with opener(path, "rt", encoding="utf-8", errors="ignore") as handle:
-        yield from _iter_sdf_records(handle)
+    from caddforge.core.molecule_files import iter_sdf_records
+
+    yield from iter_sdf_records(path)
 
 
 def _iter_sdf_records(lines: Iterable[str]) -> Iterable[str]:
-    buffer: list[str] = []
-    for line in lines:
-        buffer.append(line)
-        if line.strip() == "$$$$":
-            yield "".join(buffer)
-            buffer = []
-    if buffer:
-        yield "".join(buffer)
+    from caddforge.core.molecule_files import iter_sdf_records_from_lines
+
+    yield from iter_sdf_records_from_lines(lines)
 
 
 def _extract_sdf_title(record: str) -> str | None:
@@ -1547,7 +1541,7 @@ def _extract_sdf_property(record: str, property_name: str) -> str | None:
             continue
         values: list[str] = []
         for value_line in lines[index + 1 :]:
-            if not value_line.strip():
+            if not value_line.strip() or value_line.strip() == "$$$$":
                 break
             values.append(value_line.strip())
         if values:

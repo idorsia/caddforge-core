@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Iterator
 
 
 class ArtifactKind(str, Enum):
@@ -136,3 +136,24 @@ class SplitContract:
         default_factory=dict
     )
     item_path_field: str | None = None
+
+
+def iter_manifest_paths(path: Path, column: str) -> Iterator[Path]:
+    """Stream explicitly declared path-collection entries relative to their manifest.
+
+    Consumers share this resolver; a manifest itself is never substituted for one
+    of its molecular structures. No filename conventions are inferred.
+    """
+    import csv
+
+    if path.suffix.lower() != ".csv":
+        raise ValueError(f"Path collection output requires a CSV manifest: {path}")
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or column not in reader.fieldnames:
+            raise ValueError(f"Path collection manifest {path} does not contain column '{column}'.")
+        for row in reader:
+            value = str(row.get(column, "")).strip()
+            if value:
+                candidate = Path(value)
+                yield candidate if candidate.is_absolute() else (path.parent / candidate).resolve()

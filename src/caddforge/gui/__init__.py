@@ -1,11 +1,23 @@
 """GUI extension contracts and helpers for CADDForge."""
 
-from .extensions import GuiExtension, GuiExtensionSpec, GuiNavItem, GuiRemoteModule, discover_gui_extensions
+from .extensions import (
+    GuiExtension,
+    GuiExtensionSpec,
+    GuiNavItem,
+    GuiRemoteModule,
+    discover_gui_extensions,
+)
+from .tools import GuiEditorSpec, GuiFieldGroup, GuiResultColumn, GuiResultView, GuiToolSpec
 
 __all__ = [
+    "GuiEditorSpec",
     "GuiExtension",
     "GuiExtensionSpec",
+    "GuiFieldGroup",
     "GuiNavItem",
     "GuiRemoteModule",
+    "GuiResultColumn",
+    "GuiResultView",
+    "GuiToolSpec",
     "discover_gui_extensions",
 ]
