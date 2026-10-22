@@ -20,6 +20,7 @@ class GuiFieldGroup:
     step: Literal["inputs", "method"] = "method"
     description: str = ""
     advanced: bool = False
+    show_when: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -65,10 +66,27 @@ class GuiResultColumn:
 class GuiResultView:
     """Declare a result capability using canonical Result.paths keys."""
 
-    kind: Literal["metrics", "table", "poses", "images", "network"]
+    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory"]
     title: str = "Results"
     path_key: str | None = None
     columns: tuple[GuiResultColumn, ...] = ()
+
+
+@dataclass(frozen=True)
+class GuiResultActionSpec:
+    """Build a reviewable draft from committed results without submitting a job."""
+
+    id: str
+    title: str
+    target_tool_id: str
+    config_builder: Callable[..., dict[str, Any]] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.id or not self.id.replace("-", "").replace("_", "").isalnum():
+            raise ValueError("Result action ID must be a simple identifier")
+        parts = self.target_tool_id.split("/")
+        if len(parts) != 2 or not all(parts) or ".." in self.target_tool_id:
+            raise ValueError("Result action target must be a section/tool identifier")
 
 
 @dataclass(frozen=True)
@@ -93,6 +111,7 @@ class GuiToolSpec:
     job_preparer: Callable[..., None] | None = field(default=None, repr=False)
     backends: tuple[str, ...] = ("local", "slurm")
     contract_version: int = 2
+    result_actions: tuple[GuiResultActionSpec, ...] = ()
 
     def __post_init__(self) -> None:
         """Reject ambiguous identifiers and incompatible metadata early."""
@@ -101,6 +120,9 @@ class GuiToolSpec:
             raise ValueError("GUI tool_id must be an installed section/tool identifier")
         if self.contract_version != 2:
             raise ValueError("Unsupported GUI tool contract version")
+        actions = [action.id for action in self.result_actions]
+        if len(set(actions)) != len(actions):
+            raise ValueError("GUI result action IDs must be unique within a tool")
         identifiers = [editor.id for editor in self.editors]
         if len(set(identifiers)) != len(identifiers):
             raise ValueError("GUI editor IDs must be unique within a tool")

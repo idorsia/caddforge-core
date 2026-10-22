@@ -169,3 +169,17 @@ def test_gui_extension_discovery_via_dev_env(monkeypatch) -> None:
     specs = discover_gui_extensions()
     assert len(specs) == 1
     assert specs[0].plugin_id == "demo-ext"
+
+
+def test_gui_optional_capabilities_preserve_contract_and_validate_actions():
+    from caddforge.gui import GuiFieldGroup, GuiResultActionSpec, GuiResultView, GuiToolSpec
+    action = GuiResultActionSpec("analyze", "Analyze", "demo/analysis", lambda *args: {})
+    spec = GuiToolSpec("demo/source", "Source", "Example", result_actions=(action,),
+                       groups=(GuiFieldGroup("Mode", ("mode",), show_when={"mode": "prepared"}),),
+                       results=(GuiResultView("trajectory"), GuiResultView("timeseries")))
+    assert spec.contract_version == 2
+    assert spec.groups[0].show_when == {"mode":"prepared"}
+    with pytest.raises(ValueError, match="unique"):
+        GuiToolSpec("demo/source", "Source", "Example", result_actions=(action,action))
+    with pytest.raises(ValueError, match="identifier"):
+        GuiResultActionSpec("../analyze", "Analyze", "demo/analysis", lambda *args: {})

@@ -7,7 +7,14 @@ from .extensions import (
     GuiRemoteModule,
     discover_gui_extensions,
 )
-from .tools import GuiEditorSpec, GuiFieldGroup, GuiResultColumn, GuiResultView, GuiToolSpec
+from .tools import (
+    GuiEditorSpec,
+    GuiFieldGroup,
+    GuiResultActionSpec,
+    GuiResultColumn,
+    GuiResultView,
+    GuiToolSpec,
+)
 
 __all__ = [
     "GuiEditorSpec",
@@ -16,6 +23,7 @@ __all__ = [
     "GuiFieldGroup",
     "GuiNavItem",
     "GuiRemoteModule",
+    "GuiResultActionSpec",
     "GuiResultColumn",
     "GuiResultView",
     "GuiToolSpec",
