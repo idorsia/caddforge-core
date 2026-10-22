@@ -371,3 +371,14 @@ def test_job_registry_multiprocess_writes_are_serialized(tmp_path: Path) -> None
 
     jobs = list(list_jobs(registry_path=registry))
     assert len(jobs) == process_count * iterations
+
+
+def test_related_analysis_is_paged_provenance_not_child_ownership(tmp_path):
+    registry = tmp_path / "registry.sqlite"
+    for i in range(4):
+        record_job(Job(id=f"analysis-{i}",tool_name="analysis",metadata={"source_job_ids":["source", f"other-{i}"]}), registry_path=registry)
+    record_job(Job(id="unrelated",tool_name="analysis"),registry_path=registry)
+    jobs, total = registry_module.query_jobs(registry_path=registry,source_job_id="source",limit=2,offset=1)
+    assert total == 4 and len(jobs) == 2
+    assert all("parent_job_id" not in job.metadata for job in jobs)
+    assert registry_module.query_jobs(registry_path=registry, source_job_id="source' OR 1=1 --")[1] == 0

@@ -214,3 +214,14 @@ def test_job_identity_mismatch_never_deletes_the_directory(workspace):
     with pytest.raises(ValueError, match="identity"):
         delete_workflow_job(job.id, registry_path=registry, runs_root=runs, delete_files=True)
     assert job.run_directory.exists()
+
+
+def test_source_deletion_does_not_own_or_remove_independent_analyses(workspace):
+    runs, registry, make_job = workspace
+    source = make_job("source")
+    analysis = make_job("analysis", source_job_ids=[source.id])
+    plan = plan_job_deletion(source.id, registry_path=registry, runs_root=runs)
+    assert plan.to_dict()["child_count"] == 0
+    delete_workflow_job(source.id, registry_path=registry, runs_root=runs, delete_files=True)
+    assert get_job(analysis.id, registry_path=registry) is not None
+    assert analysis.run_directory.is_dir()

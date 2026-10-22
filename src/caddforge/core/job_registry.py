@@ -652,6 +652,7 @@ def query_jobs(
     include_children: bool = True,
     parent_job_id: str | None = None,
     include_active_campaigns: bool = False,
+    source_job_id: str | None = None,
 ) -> tuple[list[Job], int]:
     """Filter and page the registry in SQLite, including its complete match count.
 
@@ -676,6 +677,9 @@ def query_jobs(
         params.append(parent_job_id)
     elif not include_children:
         clauses.append("json_extract(metadata_json, '$.parent_job_id') IS NULL")
+    if source_job_id is not None:
+        clauses.append("EXISTS (SELECT 1 FROM json_each(jobs.metadata_json, '$.source_job_ids') source WHERE source.value = ?)")
+        params.append(source_job_id)
     if statuses:
         status_clause = f"status IN ({','.join('?' for _ in statuses)})"
         params.extend(statuses)
