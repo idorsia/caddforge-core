@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args, get_origin
 
 import yaml
-
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.fields import PydanticUndefined
 
@@ -44,9 +43,15 @@ class BaseConfig(BaseModel):
     slurm_setup_commands: list[str] = Field(default_factory=list)
     job_name: str | None = None
     export_results: bool = False
-    progress_update_interval_seconds: float = Field(5, gt=0, description="Minimum interval between measured stage reports.")
-    heartbeat_interval_seconds: float = Field(30, gt=0, description="Quiet-worker activity heartbeat interval.")
-    log_sync_interval_seconds: float = Field(30, gt=0, description="Scratch log and progress copy-back interval.")
+    progress_update_interval_seconds: float = Field(
+        5, gt=0, description="Minimum interval between measured stage reports."
+    )
+    heartbeat_interval_seconds: float = Field(
+        30, gt=0, description="Quiet-worker activity heartbeat interval."
+    )
+    log_sync_interval_seconds: float = Field(
+        30, gt=0, description="Scratch log and progress copy-back interval."
+    )
     slurm_nodes: int = 1
     slurm_ntasks: int = 1
     slurm_cpus_per_task: int = 1
@@ -70,9 +75,13 @@ class BaseConfig(BaseModel):
         has_wheelhouse = self.slurm_wheelhouse_path is not None
         has_requirements = self.slurm_requirements_path is not None
         if has_env_pack and (has_wheelhouse or has_requirements):
-            raise ValueError("slurm_env_pack_path is mutually exclusive with wheelhouse/requirements paths.")
+            raise ValueError(
+                "slurm_env_pack_path is mutually exclusive with wheelhouse/requirements paths."
+            )
         if has_wheelhouse ^ has_requirements:
-            raise ValueError("Both slurm_wheelhouse_path and slurm_requirements_path must be provided together.")
+            raise ValueError(
+                "Both slurm_wheelhouse_path and slurm_requirements_path must be provided together."
+            )
         if self.slurm_env_cache_dir is not None and not self.slurm_env_cache_dir.is_absolute():
             raise ValueError("slurm_env_cache_dir must be an absolute compute-node path.")
         if self.job_name is None or not str(self.job_name).strip():
@@ -120,11 +129,48 @@ class BaseConfig(BaseModel):
         example: dict[str, Any] = {}
         for name, field in cls.model_fields.items():
             value = field.get_default(call_default_factory=True)
-            if value is PydanticUndefined:
-                example[name] = "<REQUIRED>"
+            annotation = field.annotation
+            item = get_args(annotation)[0] if get_origin(annotation) is list else None
+            if (
+                item is not None
+                and isinstance(item, type)
+                and issubclass(item, BaseModel)
+                and (value is PydanticUndefined or not value)
+            ):
+                example[name] = [_nested_model_example(item)]
+            elif value is PydanticUndefined:
+                example[name] = (
+                    _nested_model_example(annotation)
+                    if isinstance(annotation, type) and issubclass(annotation, BaseModel)
+                    else "<REQUIRED>"
+                )
             else:
                 if isinstance(value, Path):
                     example[name] = str(value)
                 else:
                     example[name] = value
         return example
+
+
+def _nested_model_example(model: type[BaseModel]) -> dict[str, Any]:
+    """Expose nested list-item fields without maintaining parallel config schemas."""
+    from pydantic_core import to_jsonable_python
+
+    result = {}
+    for name, field in model.model_fields.items():
+        value = field.get_default(call_default_factory=True)
+        if value is PydanticUndefined and field.examples:
+            value = field.examples[0]
+        annotation = field.annotation
+        item = get_args(annotation)[0] if get_origin(annotation) is list else None
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            result[name] = _nested_model_example(annotation)
+        elif (
+            isinstance(item, type)
+            and issubclass(item, BaseModel)
+            and (value is PydanticUndefined or not value)
+        ):
+            result[name] = [_nested_model_example(item)]
+        else:
+            result[name] = "<REQUIRED>" if value is PydanticUndefined else to_jsonable_python(value)
+    return result
