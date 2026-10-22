@@ -205,6 +205,11 @@ class LogSync:
             except OSError:
                 pass
 
+    def flush(self) -> LogSyncReport:
+        """Attempt a synchronous copy before a producer removes its scratch files."""
+        self._copy_all()
+        return self.report
+
     @property
     def report(self) -> LogSyncReport:
         """Return the latest copy state without raising for failed destinations."""

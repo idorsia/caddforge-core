@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import datetime, timezone
 import logging
-from pathlib import Path
 import socket
 import traceback
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
 
 from .execution_state import (
+    ExecutionCancelledError,
+    ExecutionUncertainError,
     begin_attempt,
     read_state,
     restore_handle,
     set_phase,
-    ExecutionCancelledError,
-    ExecutionUncertainError,
 )
 from .filesystem import atomic_write_json
 from .job import Job, JobStatus
@@ -34,6 +34,77 @@ class JobExecutionError(RuntimeError):
     def __init__(self, result: Result) -> None:
         self.result = result
         super().__init__(f"Job {result.job_id} finished with {result.status.value}")
+
+
+class JobPreparationError(RuntimeError):
+    """Preparation failed before any backend submission was attempted."""
+
+    def __init__(self, job: Job, error: Exception) -> None:
+        self.job = job
+        super().__init__(
+            f"Job {job.id} preparation failed before submission: {type(error).__name__}: {error}"
+        )
+
+
+def persist_preparation_failure(
+    job: Job, error: Exception, *, registry_path: Path | None = None
+) -> None:
+    """Retain diagnostics and a terminal record without implying that a worker ran."""
+    message = f"{type(error).__name__}: {error}"
+    job.status, job.finished_at = JobStatus.FAILED, datetime.now(timezone.utc)
+    job.metadata.update(
+        preparation_error=message,
+        execution_error=message,
+        backend_submission_attempted=False,
+    )
+    try:
+        from .job_logs import worker_logging
+
+        logger_name = f"{__name__}.preparation.{job.id}"
+        with (
+            (Path(job.run_directory) / "worker.log").open("a", encoding="utf-8") as stream,
+            worker_logging(logger_name, stream, job_id=job.id, stage_name=lambda: "preparation"),
+        ):
+            logging.getLogger(logger_name).error(
+                "Preparation failed before backend submission: %s",
+                message,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+    except OSError:
+        logger.warning("Unable to persist preparation log for %s", job.id, exc_info=True)
+    try:
+        persist_result(
+            job,
+            Result(
+                job.id,
+                job.tool_name,
+                JobStatus.FAILED,
+                metrics={"error": message},
+                extra={
+                    "failure_phase": "preparation",
+                    "backend_submission_attempted": False,
+                    "error": message,
+                    "traceback": "".join(
+                        traceback.format_exception(type(error), error, error.__traceback__)
+                    ),
+                },
+            ),
+            registry_path=registry_path,
+        )
+    except Exception:
+        # A failing job directory must not prevent an independent registry from
+        # recording the failure. Keep the original preparation exception primary.
+        logger.warning("Unable to publish preparation failure for %s", job.id, exc_info=True)
+        try:
+            job.save_metadata(Path(job.run_directory) / "metadata.json")
+        except Exception:
+            logger.warning(
+                "Unable to save preparation failure metadata for %s", job.id, exc_info=True
+            )
+        try:
+            record_job(job, registry_path=registry_path)
+        except Exception:
+            logger.exception("Unable to record preparation failure for %s", job.id)
 
 
 def persist_result(job: Job, result: Result, *, registry_path: Path | None = None) -> Result:
@@ -83,21 +154,27 @@ def execute_job(
         set_phase(job, "running")
         job.save_metadata(Path(job.run_directory) / "metadata.json")
         record_job(job, registry_path=registry_path)
-        try:
-            result = invoke_workflow_callable(run, job, context)
-            if result.job_id != job.id or result.tool_name != job.tool_name:
-                raise ValueError("Worker returned a result belonging to a different job/tool")
-        except Exception as error:
-            science_error = error
-            result = Result(
-                job.id,
-                job.tool_name,
-                JobStatus.FAILED,
-                extra={
-                    "error": f"{type(error).__name__}: {error}",
-                    "traceback": traceback.format_exc(),
-                },
-            )
+        from .reporting import job_reporting
+
+        with job_reporting(job, context) as reporter:
+            try:
+                result = invoke_workflow_callable(run, job, context)
+                if result.job_id != job.id or result.tool_name != job.tool_name:
+                    raise ValueError("Worker returned a result belonging to a different job/tool")
+            except Exception as error:  # noqa: BLE001 - persist arbitrary scientific failures at the worker boundary.
+                science_error = error
+                result = Result(
+                    job.id,
+                    job.tool_name,
+                    JobStatus.FAILED,
+                    extra={
+                        "error": f"{type(error).__name__}: {error}",
+                        "traceback": traceback.format_exc(),
+                    },
+                )
+            if result.status == JobStatus.COMPLETED:
+                reporter.stage("publication", summary="Publishing execution evidence")
+            reporter.finish(result.status.value.lower())
         saved = persist_result(job, result, registry_path=registry_path)
         context.finish_persistence()
     except Exception as error:
@@ -127,7 +204,7 @@ def execute_job(
         try:
             set_phase(job, "persistence_failed", status=JobStatus.FAILED.value, error=str(error))
         except (OSError, ExecutionCancelledError, ExecutionUncertainError):
-            logger.error("Unable to persist execution failure for %s", job.id, exc_info=True)
+            logger.exception("Unable to persist execution failure for %s", job.id)
         raise
     if science_error is not None:
         raise science_error

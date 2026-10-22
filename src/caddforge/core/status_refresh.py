@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 from .backends.slurm import SlurmBackend, SlurmJobHandle
 from .job import Job, JobStatus
-from .job_registry import get_job, record_job, update_status
+from .job_registry import get_job, get_job_tree, record_job, update_status
 from .result import Result
 
 logger = logging.getLogger(__name__)
@@ -26,6 +26,7 @@ def refresh_job_status(
     job: Job,
     *,
     registry_path: Path | None = None,
+    allow_legacy_finalizer: bool = True,
 ) -> Job:
     """Refresh one job status from backend/external systems.
 
@@ -46,7 +47,7 @@ def refresh_job_status(
             for child_id in metadata.get("child_job_ids", []):
                 child = get_job(child_id, registry_path=registry_path)
                 if child is not None:
-                    refresh_job_status(child, registry_path=registry_path)
+                    refresh_job_status(child, registry_path=registry_path, allow_legacy_finalizer=allow_legacy_finalizer)
                     if child.status == JobStatus.RUNNING:
                         job.status = JobStatus.RUNNING
                         break
@@ -57,7 +58,7 @@ def refresh_job_status(
         _refresh_attempt_job(job, registry_path=registry_path)
         return job
     if metadata.get("job_kind") == "repeat_parent" and job.status not in _TERMINAL_STATUSES:
-        _refresh_repeat_parent(job, registry_path=registry_path)
+        _refresh_repeat_parent(job, registry_path=registry_path, allow_finalizer=allow_legacy_finalizer)
         return job
 
     if job.backend == "slurm":
@@ -68,10 +69,30 @@ def refresh_job_status(
     return job
 
 
+def refresh_job_family_status(
+    job: Job, *, registry_path: Path | None = None, allow_legacy_finalizer: bool = True
+) -> Job:
+    """Explicitly reconcile every registered descendant, then the parent.
+
+    Include terminal children: cancellation can leave unresolved native execution
+    evidence even when all displayed outcomes are already terminal.
+    """
+    for child in get_job_tree(job.id, registry_path=registry_path):
+        if child.id != job.id:
+            refresh_job_status(
+                child, registry_path=registry_path,
+                allow_legacy_finalizer=allow_legacy_finalizer,
+            )
+    return refresh_job_status(
+        job, registry_path=registry_path, allow_legacy_finalizer=allow_legacy_finalizer
+    )
+
+
 def _refresh_attempt_job(job: Job, *, registry_path: Path | None) -> None:
     """Reconcile worker evidence and durable handles without executing tool code."""
-    from .execution import build_backend, load_result_for_job
     from caddforge.config import BaseConfig
+
+    from .execution import build_backend, load_result_for_job, reconcile_terminal_execution
     from .execution_state import read_state, restore_handle
 
     local = _load_job_metadata(job)
@@ -94,6 +115,10 @@ def _refresh_attempt_job(job: Job, *, registry_path: Path | None) -> None:
             job.metadata["execution_error"] = (
                 "Committed result is missing or does not match its attempt"
             )
+    elif job.status == JobStatus.CANCELLED:
+        # Older queued jobs may have only a cancelled metadata/registry record.
+        # Keep that outcome while checking whether native execution has stopped.
+        pass
     else:
         backend = build_backend(job.backend, BaseConfig(registry_path=registry_path))
         if backend.restore_handle(job) is not None:
@@ -106,6 +131,9 @@ def _refresh_attempt_job(job: Job, *, registry_path: Path | None) -> None:
         elif state.get("phase") in {"submitting", "uncertain"}:
             job.metadata["execution_uncertain"] = True
     if job.status in _TERMINAL_STATUSES:
+        if job.status == JobStatus.CANCELLED or job.metadata.get("execution_uncertain"):
+            backend = build_backend(job.backend, BaseConfig(registry_path=registry_path))
+            reconcile_terminal_execution(job, backend, repair_cancelled_attempt=True)
         job.finished_at = job.finished_at or datetime.now().astimezone()
     job.save_metadata(Path(job.run_directory) / "metadata.json")
     record_job(job, registry_path=registry_path)
@@ -179,7 +207,7 @@ def _refresh_slurm_job(job: Job, *, registry_path: Path | None) -> None:
         record_job(job, registry_path=registry_path)
 
 
-def _refresh_repeat_parent(job: Job, *, registry_path: Path | None) -> None:
+def _refresh_repeat_parent(job: Job, *, registry_path: Path | None, allow_finalizer: bool = True) -> None:
     """Refresh a repeat-parent job by checking all child job statuses.
 
     When all children have reached a terminal status and no result_record.json
@@ -209,7 +237,7 @@ def _refresh_repeat_parent(job: Job, *, registry_path: Path | None) -> None:
             continue
         # Recursively refresh child (they are normal Slurm jobs)
         if child_job.status not in _TERMINAL_STATUSES:
-            refresh_job_status(child_job, registry_path=registry_path)
+            refresh_job_status(child_job, registry_path=registry_path, allow_legacy_finalizer=allow_finalizer)
             # Re-fetch in case refresh updated it
             child_job = get_job(child_id, registry_path=registry_path) or child_job
         child_statuses[child_id] = child_job.status
@@ -233,6 +261,9 @@ def _refresh_repeat_parent(job: Job, *, registry_path: Path | None) -> None:
         record_job(job, registry_path=registry_path)
         logger.debug("repeat_parent %s: already aggregated, status=%s", job.id, job.status.value)
         return
+
+    if not allow_finalizer:
+        return  # Interactive monitoring must never run scientific aggregation.
 
     # Attempt to call the tool-specific aggregation finalizer
     logger.info("repeat_parent %s: all children done, aggregating results", job.id)
@@ -561,3 +592,30 @@ def get_refreshed_job(job_id: str, *, registry_path: Path | None = None) -> Job 
     if job is None:
         return None
     return refresh_job_status(job, registry_path=registry_path)
+
+
+def refresh_child_jobs_status(
+    job: Job, *, registry_path: Path | None = None, offset: int = 0, limit: int = 25
+) -> int:
+    """Bound child reconciliation for CLI monitoring without scientific finalizers."""
+    from .job_registry import query_jobs
+
+    children, total = query_jobs(
+        registry_path=registry_path,
+        parent_job_id=job.id,
+        statuses=["PENDING", "RUNNING"],
+        limit=limit,
+        offset=offset,
+    )
+    if not children and not total:
+        ids = job.metadata.get("child_job_ids", [])
+        total = len(ids)
+        children = [
+            child
+            for identifier in ids[offset : offset + limit]
+            if (child := get_job(identifier, registry_path=registry_path)) is not None
+        ]
+    for child in children:
+        if child.status not in _TERMINAL_STATUSES:
+            refresh_job_status(child, registry_path=registry_path, allow_legacy_finalizer=False)
+    return offset + limit if offset + limit < total else 0

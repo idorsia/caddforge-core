@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime
 import json
+from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,16 +15,17 @@ from pydantic import BaseModel
 from caddforge.config import BaseConfig
 
 from .artifacts import InputPort
-from .filesystem import atomic_write_json
 from .backend import Backend
 from .backends import LocalBackend
+from .filesystem import atomic_write_json
 from .job import Job
 from .job_registry import record_job
 from .result import Result
-from .runtime_inputs import build_runtime_input_plan, wrap_runtime_inputs
 from .runtime_helpers import build_slurm_backend_from_config, normalize_registry_path
+from .runtime_inputs import build_runtime_input_plan, wrap_runtime_inputs
 
 EmitFn = Callable[[str], None]
+_PREPARATION_RUNS_ROOT: ContextVar[Path | None] = ContextVar("preparation_runs_root", default=None)
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,9 @@ class ShellChildJobSpec:
 
 def default_run_directory(runs_root: Path | str, job_id: str) -> Path:
     """Return the standard dated run directory for a job id."""
+    configured_root = _PREPARATION_RUNS_ROOT.get()
+    if Path(runs_root) == Path("runs") and configured_root is not None:
+        runs_root = configured_root
     date_prefix = datetime.now().astimezone().strftime("%Y-%m-%d")
     return Path(runs_root) / date_prefix / job_id
 
@@ -128,7 +134,11 @@ def prepare_workflow_job(
 ) -> Job:
     """Prepare and persist a job before backend submission."""
     _resolve_submission_paths(workflow, cfg, submission_cwd)
-    job = workflow.prepare_job()
+    token = _PREPARATION_RUNS_ROOT.set(Path(runs_root).expanduser().resolve())
+    try:
+        job = workflow.prepare_job()
+    finally:
+        _PREPARATION_RUNS_ROOT.reset(token)
     job.backend = backend_name
     runs_root_path = Path(runs_root)
     if cfg.run_directory is None and runs_root_path != Path("runs"):
@@ -147,6 +157,8 @@ def prepare_workflow_job(
     metadata["backend"] = backend_name
     metadata["submission_cwd"] = str(Path(submission_cwd or Path.cwd()).resolve())
     metadata["export_results"] = bool(getattr(cfg, "export_results", False))
+    from .reporting import reporting_settings
+    metadata["reporting"] = reporting_settings(cfg)
     resolved_job_name = job_name or getattr(cfg, "job_name", None)
     if resolved_job_name:
         metadata["job_name"] = str(resolved_job_name)
@@ -231,6 +243,55 @@ def build_backend(
     )
 
 
+def reconcile_terminal_execution(
+    job: Job, backend: Backend, *, repair_cancelled_attempt: bool = False
+) -> bool | None:
+    """Check whether a terminal job's native execution has actually stopped.
+
+    Cancellation acknowledgement is not proof of worker exit. Return None when
+    there is no native handle, False for active/unobservable execution and True
+    only for a terminal backend observation. Clear stale uncertainty only with
+    that proof. Explicit status refresh may close an old cancelled attempt after
+    verification, retaining its earlier phase/status as reconciliation evidence.
+    Preview/deletion callers leave attempt files untouched. Scientific results
+    are never fabricated or modified. Callers persist the updated job metadata.
+    """
+    from .execution_state import TERMINAL, read_state, set_phase, submission_lock
+    from .job import JobStatus
+
+    repair = (
+        repair_cancelled_attempt
+        and job.status == JobStatus.CANCELLED
+        and job.run_directory is not None
+    )
+    lock = submission_lock(Path(job.run_directory)) if repair else nullcontext()
+    with lock:
+        if backend.restore_handle(job) is None:
+            return None
+        try:
+            observed = backend.observe_status(job)
+        except (OSError, RuntimeError):
+            observed = None
+        if observed is None or observed not in TERMINAL:
+            job.metadata["execution_uncertain"] = True
+            return False
+        state = read_state(job)
+        if repair and state and state.get("phase") not in {"cancelled", "terminal"}:
+            set_phase(
+                job,
+                "cancelled",
+                status=JobStatus.CANCELLED.value,
+                stop_verification={
+                    "previous_phase": state.get("phase"),
+                    "previous_status": state.get("status"),
+                    "backend_status": observed.value,
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        job.metadata.pop("execution_uncertain", None)
+        return True
+
+
 def load_result_for_job(job: Job) -> Result | None:
     """Load the canonical result for a job if it exists."""
     if not job.run_directory:
@@ -300,10 +361,16 @@ def submit_workflow(
         submission_cwd=submission_cwd,
     )
     if prepared_job_callback is not None:
-        prepared_job_callback(job)
-        persist_config(cfg, Path(job.run_directory))
-        job.save_metadata(Path(job.run_directory) / "metadata.json")
-        record_job(job, registry_path=cfg.registry_path)
+        try:
+            prepared_job_callback(job)
+            persist_config(cfg, Path(job.run_directory))
+            job.save_metadata(Path(job.run_directory) / "metadata.json")
+            record_job(job, registry_path=cfg.registry_path)
+        except Exception as error:
+            from .lifecycle import JobPreparationError, persist_preparation_failure
+
+            persist_preparation_failure(job, error, registry_path=cfg.registry_path)
+            raise JobPreparationError(job, error) from error
 
     return submit_prepared_workflow_job(
         workflow,
@@ -336,6 +403,8 @@ def prepare_callable_job(
     job.metadata.setdefault("backend", backend_name)
     job.metadata.setdefault("submission_cwd", str(Path(submission_cwd or Path.cwd()).resolve()))
     job.metadata["export_results"] = bool(getattr(cfg, "export_results", False))
+    from .reporting import reporting_settings
+    job.metadata["reporting"] = reporting_settings(cfg)
     persist_config(cfg, job.run_directory)
     job.save_metadata(job.run_directory / "metadata.json")
     record_job(job, registry_path=cfg.registry_path)
@@ -440,4 +509,62 @@ def submit_shell_child_jobs(
         child_job.save_metadata(spec.run_directory / "metadata.json")
         record_job(child_job, registry_path=cfg.registry_path)
         child_jobs.append(child_job)
+    parent_job.metadata.setdefault("child_run_directories", {}).update(
+        {child.id: str(child.run_directory) for child in child_jobs}
+    )
     return child_jobs
+
+
+@dataclass(frozen=True)
+class CallableChildJobSpec:
+    """Backend-neutral independent child using the ordinary callable worker lifecycle."""
+
+    id: str
+    tool_name: str
+    run_directory: Path
+    metadata: dict[str, Any]
+    run: Callable
+
+
+def submit_callable_child_jobs(
+    parent_job: Job,
+    cfg: BaseConfig,
+    specs: list[CallableChildJobSpec],
+    *,
+    backend_options: BackendOptions | None = None,
+) -> list[Job]:
+    """Submit every independent worker without a scheduler-side scientific monitor."""
+    backend = build_backend(parent_job.backend, cfg, options=backend_options)
+    children = []
+    for spec in specs:
+        child = Job(
+            id=spec.id,
+            tool_name=spec.tool_name,
+            backend=parent_job.backend,
+            run_directory=spec.run_directory,
+            metadata={**spec.metadata, "parent_job_id": parent_job.id},
+        )
+        child_cfg = cfg.model_copy(deep=True, update={"run_directory": spec.run_directory})
+        prepare_callable_job(child, child_cfg, backend_name=parent_job.backend)
+        # Publish the tree before launching a potentially long-running local child.
+        parent_job.metadata.setdefault("child_run_directories", {})[child.id] = str(
+            child.run_directory
+        )
+        identifiers = parent_job.metadata.setdefault("child_job_ids", [])
+        if child.id not in identifiers:
+            identifiers.append(child.id)
+        parent_job.save_metadata(Path(parent_job.run_directory) / "metadata.json")
+        record_job(parent_job, registry_path=cfg.registry_path)
+        handle = backend.submit(child, spec.run)
+        identifier = getattr(handle, "slurm_job_id", None) or getattr(handle, "pid", None)
+        if identifier is not None:
+            child.metadata["backend_job_id"] = identifier
+            if hasattr(handle, "slurm_job_id"):
+                child.metadata["slurm_job_id"] = identifier
+        child.save_metadata(spec.run_directory / "metadata.json")
+        record_job(child, registry_path=cfg.registry_path)
+        children.append(child)
+    parent_job.metadata.setdefault("child_run_directories", {}).update(
+        {child.id: str(child.run_directory) for child in children}
+    )
+    return children

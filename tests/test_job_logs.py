@@ -47,7 +47,7 @@ def test_worker_logs_timestamp_events_and_heartbeat_then_restore_logger():
         while "Still running" not in stream.getvalue() and time.monotonic() < deadline:
             time.sleep(0.005)
     result = stream.getvalue()
-    assert re.search(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z INFO attempt=\w+ event=1\]", result)
+    assert re.search(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z INFO attempt=\w+ job=unknown session=\w+ event=1 stage=\"\"\]", result)
     assert "Still running" in result
     assert (logger.level, logger.propagate, logger.handlers) == previous
 

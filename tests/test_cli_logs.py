@@ -25,7 +25,9 @@ def test_follow_log_handles_replaced_snapshot_without_duplicate_events(
         status=JobStatus.COMPLETED,
     )
     monkeypatch.setattr(main, "get_job", lambda _job_id: job)
-    monkeypatch.setattr(main, "_maybe_refresh_status_from_backend", lambda _job: None)
+    monkeypatch.setattr(main, "refresh_child_jobs_status", lambda *args, **kwargs: 0)
+    monkeypatch.setattr("caddforge.core.job_registry.child_job_counts", lambda *args, **kwargs: {})
+    monkeypatch.setattr(main, "_maybe_refresh_status_from_backend", lambda _job, **kwargs: None)
     ticks = iter((0.0, 2.0))
     monkeypatch.setattr(main.time, "monotonic", lambda: next(ticks))
 
@@ -57,7 +59,9 @@ def test_parent_follow_combines_live_children_and_parent_with_independent_event_
         metadata={"child_run_directories": {"pilot": str(pilot), "replica": str(replica)}},
     )
     monkeypatch.setattr(main, "get_job", lambda _: job)
-    monkeypatch.setattr(main, "_maybe_refresh_status_from_backend", lambda _: None)
+    monkeypatch.setattr(main, "refresh_child_jobs_status", lambda *args, **kwargs: 0)
+    monkeypatch.setattr("caddforge.core.job_registry.child_job_counts", lambda *args, **kwargs: {})
+    monkeypatch.setattr(main, "_maybe_refresh_status_from_backend", lambda _, **kwargs: None)
     ticks = iter((0.0, 1.0, 2.0))
     monkeypatch.setattr(main.time, "monotonic", lambda: next(ticks))
 
@@ -97,10 +101,12 @@ def test_graph_follow_keeps_other_streams_live_during_share_outage(tmp_path, mon
               status=JobStatus.COMPLETED,
               metadata={"child_run_directories": {"slow": str(slow), "fast": str(fast)}})
     monkeypatch.setattr(main, "get_job", lambda _: job)
-    monkeypatch.setattr(main, "_maybe_refresh_status_from_backend", lambda _: None)
+    monkeypatch.setattr(main, "refresh_child_jobs_status", lambda *args, **kwargs: 0)
+    monkeypatch.setattr("caddforge.core.job_registry.child_job_counts", lambda *args, **kwargs: {})
+    monkeypatch.setattr(main, "_maybe_refresh_status_from_backend", lambda _, **kwargs: None)
     ticks = iter((0.0, 2.0))
     monkeypatch.setattr(main.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    monkeypatch.setattr(main.time, "sleep", lambda _, **kwargs: None)
     real_read = LogCursor.read
     failed = False
 

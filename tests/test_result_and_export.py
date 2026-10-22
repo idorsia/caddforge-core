@@ -8,6 +8,144 @@ from caddforge.core.result import Result
 from caddforge.core.results_export import export_results, should_auto_export_results
 
 
+def family(tmp_path):
+    root = tmp_path / "run"
+    (root / "results/gamd").mkdir(parents=True)
+    (root / "results/gamd/combined.xtc").write_text("combined frames")
+    destination = tmp_path / "exports"
+    destination.mkdir()
+    parent = Job(
+        id="parent",
+        tool_name="dummy",
+        status=JobStatus.COMPLETED,
+        run_directory=root,
+        metadata={
+            "export_results": True,
+            "submission_cwd": str(destination),
+            "job_name": "ensemble",
+            "results_export_include_children": True,
+            "child_run_directories": {},
+        },
+    )
+    for name in ("pilot", "replica_0", "replica_1"):
+        directory = root / name
+        (directory / "results/gamd").mkdir(parents=True)
+        (directory / "results/gamd/state.chk").write_text(name)
+        (directory / "worker.log").write_text(f"{name} activity")
+        child = Job(
+            id=name,
+            tool_name="dummy",
+            run_directory=directory,
+            status=JobStatus.FAILED if name == "replica_1" else JobStatus.COMPLETED,
+            metadata={"parent_job_id": parent.id, "export_results": False},
+        )
+        child.save_metadata(directory / "metadata.json")
+        parent.metadata["child_run_directories"][name] = str(directory)
+    parent.save_metadata(root / "metadata.json")
+    return parent, destination
+
+
+def test_family_export_has_one_directory_and_removes_only_owned_obsolete_files(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    parent, destination = family(tmp_path)
+    monkeypatch.setattr(
+        shutil,
+        "copystat",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("metadata forbidden")),
+    )
+    target = export_results(parent)
+    assert target == destination / "ensemble"
+    assert (target / "gamd/combined.xtc").is_file()
+    for name in ("pilot", "replica_0", "replica_1"):
+        assert (target / name / "gamd/state.chk").read_text() == name
+        assert (target / name / "worker.log").is_file()
+    index = json.loads((target / "export_index.json").read_text())
+    assert index["components"][-1]["status"] == "FAILED"
+    (target / "notes.txt").write_text("user notes")
+    (target / "pilot/gamd/state.chk").write_text("user modified old artifact")
+    (Path(parent.run_directory) / "replica_0/results/gamd/state.chk").unlink()
+    (Path(parent.run_directory) / "pilot/results/gamd/state.chk").unlink()
+    assert export_results(parent) == target
+    assert not (target / "replica_0/gamd/state.chk").exists()
+    assert (target / "pilot/gamd/state.chk").read_text() == "user modified old artifact"
+    assert (target / "notes.txt").read_text() == "user notes"
+    assert len(list(destination.glob("ensemble*"))) == 1
+
+
+def test_failed_export_reuses_reservation_and_serializes_competing_call(tmp_path, monkeypatch):
+    import threading
+    import caddforge.core.results_export as module
+
+    parent, destination = family(tmp_path)
+    real = module.copy_verified
+    started, release = threading.Event(), threading.Event()
+    outcome = []
+
+    def blocked(source, target):
+        started.set()
+        assert release.wait(3)
+        raise OSError("synthetic interrupted export")
+
+    monkeypatch.setattr(module, "copy_verified", blocked)
+    worker = threading.Thread(target=lambda: outcome.append(export_results(parent)))
+    worker.start()
+    try:
+        assert started.wait(3)
+        assert export_results(parent) is None
+    finally:
+        release.set()
+        worker.join(3)
+    assert outcome == [None]
+    marker = Path(parent.run_directory) / "results_export.json"
+    state = json.loads(marker.read_text())
+    assert state["complete"] is False
+    monkeypatch.setattr(module, "copy_verified", real)
+    assert str(export_results(parent)) == state["exported_to"]
+    assert json.loads(marker.read_text())["complete"] is True
+    assert len(list(destination.glob("ensemble*"))) == 1
+
+
+def test_family_export_waits_for_parent_and_rejects_foreign_children(tmp_path):
+    parent, destination = family(tmp_path)
+    parent.status = JobStatus.RUNNING
+    assert not should_auto_export_results(parent)
+    assert export_results(parent) is None
+    parent.status = JobStatus.COMPLETED
+    parent.metadata["child_run_directories"]["foreign"] = str(tmp_path / "foreign")
+    assert export_results(parent) is None
+    assert not list(destination.glob("ensemble*"))
+
+
+def test_family_export_indexes_dependency_blocked_children_without_copying_live_files(tmp_path):
+    parent, _ = family(tmp_path)
+    parent.status = JobStatus.FAILED
+    metadata = Path(parent.run_directory) / "replica_1/metadata.json"
+    payload = json.loads(metadata.read_text())
+    payload["status"] = "PENDING"
+    metadata.write_text(json.dumps(payload))
+    target = export_results(parent)
+    assert (target / "pilot/gamd/state.chk").is_file()
+    assert not (target / "replica_1").exists()
+    index = json.loads((target / "export_index.json").read_text())
+    child = next(item for item in index["components"] if item["job_id"] == "replica_1")
+    assert child["available"] is False and child["files"] == []
+    assert "no confirmed terminal metadata" in child["unavailable_reason"]
+
+
+def test_family_refresh_keeps_previous_copies_of_temporarily_unavailable_child(tmp_path):
+    parent, _ = family(tmp_path)
+    target = export_results(parent)
+    metadata = Path(parent.run_directory) / "replica_1/metadata.json"
+    payload = json.loads(metadata.read_text())
+    payload["status"] = "PENDING"
+    metadata.write_text(json.dumps(payload))
+    assert export_results(parent) == target
+    assert (target / "replica_1/gamd/state.chk").read_text() == "replica_1"
+
+
 def test_result_serialization_roundtrip(tmp_path: Path) -> None:
     """Round-trip Result through dict and JSON file."""
     result = Result(
@@ -47,6 +185,20 @@ def test_should_auto_export_results_reads_job_metadata(tmp_path: Path) -> None:
         metadata={"export_results": True},
     )
     assert should_auto_export_results(job) is True
+
+
+def test_export_metadata_outage_does_not_interrupt_result_persistence(tmp_path, monkeypatch):
+    import caddforge.core.results_export as module
+
+    job = Job(id="safe", tool_name="dummy", run_directory=tmp_path,
+              metadata={"export_results": True})
+
+    def unavailable(path):
+        raise OSError("metadata share temporarily offline")
+
+    monkeypatch.setattr(module, "_json", unavailable)
+    assert should_auto_export_results(job)
+    assert export_results(job) is None
 
 
 def test_export_results_to_submission_dir(tmp_path: Path) -> None:

@@ -27,10 +27,10 @@ class ExecutionUncertainError(RuntimeError):
 
 
 @contextmanager
-def submission_lock(directory: Path) -> Iterator[None]:
+def submission_lock(directory: Path, *, lock_name: str = ".execution.lock") -> Iterator[None]:
     """Serialize submission/resume/cancellation without blocking a second client."""
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / ".execution.lock").open("a") as handle:
+    with (directory / lock_name).open("a") as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -63,7 +63,7 @@ def begin_attempt(job: Job) -> None:
         return
     root = Path(job.run_directory)
     old_files = [root / "execution_attempt.json", root / "execution_handle.json"]
-    old_files += [root / "results" / name for name in ("result_record.json", "results.json")]
+    old_files += [root / "results" / name for name in ("result_record.json", "results.json", "progress.json")]
     if any(path.exists() for path in old_files):
         old_files += [
             root / name
@@ -72,6 +72,8 @@ def begin_attempt(job: Job) -> None:
                 "config.json",
                 "stdout.log",
                 "stderr.log",
+                "worker.log",
+                "log_sources.json",
                 "slurm_payload.pkl",
                 "slurm_job.sh",
                 "local_payload.pkl",
@@ -82,6 +84,25 @@ def begin_attempt(job: Job) -> None:
         present = [path for path in old_files if path.exists()]
         for path in present:
             copy_verified(path, archive / path.name)
+        # Keep declared engine output with the attempt, preserving relative paths.
+        declared = list(job.metadata.get("log_sources", []))
+        try:
+            sidecar = root / "log_sources.json"
+            if sidecar.stat().st_size < 256 * 1024:
+                declared.extend(json.loads(sidecar.read_text()).get("sources", []))
+        except (OSError, ValueError):
+            pass
+        copied_logs = set()
+        for entry in declared:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                continue
+            path = (root / entry["path"]).resolve()
+            if root.resolve() not in path.parents or path in copied_logs or path in present or not path.is_file():
+                continue
+            copy_verified(path, archive / "logs" / path.relative_to(root.resolve()))
+            copied_logs.add(path)
+        for path in copied_logs:
+            path.unlink(missing_ok=True)
         # Preserve the old authority and restart configuration until the new
         # attempt is committed. Interrupted archival can be retried safely.
         for path in present:

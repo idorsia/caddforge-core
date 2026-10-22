@@ -61,6 +61,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     run_directory TEXT,
     metadata_json TEXT
 );
+CREATE INDEX IF NOT EXISTS jobs_status_creation_time ON jobs(status, datetime(created_at), job_id);
+CREATE INDEX IF NOT EXISTS jobs_creation_time ON jobs(datetime(created_at), job_id);
+CREATE INDEX IF NOT EXISTS jobs_parent ON jobs(json_extract(metadata_json, '$.parent_job_id'));
+CREATE TABLE IF NOT EXISTS deleted_jobs (
+    job_id TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
+);
 """
 
 
@@ -451,6 +458,9 @@ def record_job(job: Job, registry_path: Path | None = None) -> None:
     def _record() -> None:
         with _registry_lock(registry_path):
             with _connect(registry_path) as conn:
+                # A status/log refresh that started before deletion must not resurrect it.
+                if conn.execute("SELECT 1 FROM deleted_jobs WHERE job_id = ?", (job.id,)).fetchone():
+                    return
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO jobs (
@@ -629,6 +639,86 @@ def list_jobs(
     return [_row_to_job(row) for row in rows]
 
 
+def query_jobs(
+    *,
+    registry_path: Path | None = None,
+    statuses: Sequence[str] | None = None,
+    search: str | None = None,
+    tool: str | None = None,
+    backend: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    sort: str = "newest",
+    include_children: bool = True,
+    parent_job_id: str | None = None,
+    include_active_campaigns: bool = False,
+) -> tuple[list[Job], int]:
+    """Filter and page the registry in SQLite, including its complete match count.
+
+    Search is literal and case-insensitive. Values are bound parameters; callers
+    cannot inject SQL through sort, tool names, or wildcard characters.
+    """
+    if registry_access_disabled():
+        return [], 0
+    if not 1 <= limit <= 500 or offset < 0:
+        raise ValueError("Job pages require limit 1..500 and non-negative offset")
+    order = {
+        "newest": "datetime(created_at) DESC, job_id DESC",
+        "oldest": "datetime(created_at) ASC, job_id ASC",
+        "name": "COALESCE(json_extract(metadata_json, '$.job_name'), job_id) COLLATE NOCASE, job_id",
+    }.get(sort)
+    if order is None:
+        raise ValueError("Unknown job sort order")
+    clauses: list[str] = []
+    params: list[Any] = []
+    if parent_job_id is not None:
+        clauses.append("json_extract(metadata_json, '$.parent_job_id') = ?")
+        params.append(parent_job_id)
+    elif not include_children:
+        clauses.append("json_extract(metadata_json, '$.parent_job_id') IS NULL")
+    if statuses:
+        status_clause = f"status IN ({','.join('?' for _ in statuses)})"
+        params.extend(statuses)
+        campaign_statuses = [value for value in statuses if value in {"PENDING", "RUNNING"}]
+        if include_active_campaigns and campaign_statuses:
+            status_clause = "(" + status_clause + " OR (json_extract(metadata_json, '$.completion_scope')='submission' AND EXISTS (SELECT 1 FROM jobs child WHERE json_extract(child.metadata_json, '$.parent_job_id')=jobs.job_id AND child.status IN (" + ",".join("?" for _ in campaign_statuses) + "))))"
+            params.extend(campaign_statuses)
+        clauses.append(status_clause)
+    if tool:
+        parts = tool.split("/", 1)
+        clauses.append("tool_name = ?")
+        params.append(parts[-1])
+        if len(parts) == 2:
+            clauses.append("json_extract(metadata_json, '$.section') = ?")
+            params.append(parts[0])
+    if backend:
+        clauses.append("backend = ?")
+        params.append(backend)
+    if search and search.strip():
+        columns = (
+            "job_id", "tool_name", "backend",
+            "COALESCE(json_extract(metadata_json, '$.job_name'), '')",
+            "COALESCE(json_extract(metadata_json, '$.section'), '')",
+        )
+        clauses.append("(" + " OR ".join(f"instr(lower({column}), lower(?)) > 0" for column in columns) + ")")
+        params.extend([search.strip()] * len(columns))
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+
+    def _query() -> tuple[list[Job], int]:
+        with _registry_lock(registry_path):
+            with _connect(registry_path) as conn:
+                total = conn.execute("SELECT COUNT(*) FROM jobs" + where, params).fetchone()[0]
+                rows = conn.execute(
+                    "SELECT job_id, tool_name, backend, status, created_at, started_at, "
+                    "finished_at, run_directory, metadata_json FROM jobs"
+                    + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+                    [*params, limit, offset],
+                ).fetchall()
+        return [_row_to_job(row) for row in rows], int(total)
+
+    return _retry_registry_operation(_query, description="query jobs")
+
+
 def delete_job(job_id: str, registry_path: Path | None = None) -> None:
     """Delete a job from the registry.
 
@@ -643,6 +733,161 @@ def delete_job(job_id: str, registry_path: Path | None = None) -> None:
         with _registry_lock(registry_path):
             with _connect(registry_path) as conn:
                 conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+                conn.execute(
+                    "INSERT OR IGNORE INTO deleted_jobs VALUES (?, ?)",
+                    (job_id, datetime.now().astimezone().isoformat()),
+                )
                 conn.commit()
 
     _retry_registry_operation(_delete, description=f"delete job {job_id}")
+
+
+_JOB_FAMILY_CTE = """WITH RECURSIVE family(job_id) AS (
+            SELECT job_id FROM jobs WHERE job_id = ?
+            UNION
+            SELECT child.job_id FROM jobs child JOIN family parent
+            ON json_extract(child.metadata_json, '$.parent_job_id') = parent.job_id
+            UNION
+            SELECT child.job_id FROM family parent
+            JOIN jobs owner ON owner.job_id = parent.job_id
+            JOIN json_each(owner.metadata_json, '$.child_job_ids') declared
+            JOIN jobs child ON child.job_id = declared.value
+        )"""
+
+
+def _read_job_tree(conn: sqlite3.Connection, job_id: str) -> list[Job]:
+    rows = conn.execute(
+        _JOB_FAMILY_CTE + """
+        SELECT j.job_id, j.tool_name, j.backend, j.status, j.created_at, j.started_at,
+               j.finished_at, j.run_directory, j.metadata_json
+        FROM jobs j JOIN family f ON j.job_id = f.job_id ORDER BY j.job_id""",
+        (job_id,),
+    ).fetchall()
+    return [_row_to_job(row) for row in rows]
+
+
+def get_job_tree(job_id: str, *, registry_path: Path | None = None) -> list[Job]:
+    """Read descendants declared by parent links or legacy child-ID lists, cycle safely."""
+    def query() -> list[Job]:
+        with _registry_lock(registry_path), _connect(registry_path) as conn:
+            return _read_job_tree(conn, job_id)
+
+    return _retry_registry_operation(query, description=f"read job tree {job_id}")
+
+
+def registered_run_directories(*, registry_path: Path | None = None) -> list[tuple[str, str]]:
+    """Read directory ownership without deserializing job metadata."""
+    def query() -> list[tuple[str, str]]:
+        with _registry_lock(registry_path), _connect(registry_path) as conn:
+            return conn.execute(
+                "SELECT job_id, run_directory FROM jobs WHERE run_directory IS NOT NULL"
+            ).fetchall()
+
+    return _retry_registry_operation(query, description="read registered run directories")
+
+
+def delete_job_tree_records(
+    job_id: str, expected: list[Job], *, registry_path: Path | None = None
+) -> None:
+    """Atomically remove a terminal family only if its execution records are unchanged."""
+    def remove() -> None:
+        with _registry_lock(registry_path), _connect(registry_path) as conn:
+            current = _read_job_tree(conn, job_id)
+            previous = sorted((j.to_metadata_dict() for j in expected), key=lambda j: j["job_id"])
+            if [j.to_metadata_dict() for j in current] != previous:
+                raise ValueError("Job records changed during deletion; refresh and try again")
+            if any(j.status in {JobStatus.PENDING, JobStatus.RUNNING} for j in current):
+                raise ValueError("Cancel active jobs and wait for execution to stop before deletion")
+            deleted_at = datetime.now().astimezone().isoformat()
+            with conn:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO deleted_jobs VALUES (?, ?)",
+                    [(j.id, deleted_at) for j in current],
+                )
+                conn.executemany("DELETE FROM jobs WHERE job_id = ?", [(j.id,) for j in current])
+
+    _retry_registry_operation(remove, description=f"delete job tree {job_id}")
+
+
+def summarize_jobs(*, registry_path: Path | None = None, today: str, since: str, include_children: bool = True) -> dict[str, Any]:
+    """Aggregate overview counts in SQLite without loading historical metadata."""
+    if registry_access_disabled():
+        return {"status": {}, "backend": {}, "tool": {}, "totals": {}}
+
+    def query():
+        where = "" if include_children else " WHERE json_extract(metadata_json, '$.parent_job_id') IS NULL"
+        with _registry_lock(registry_path):
+            with _connect(registry_path) as conn:
+                grouped = {field: dict(conn.execute(f"SELECT {field}, COUNT(*) FROM jobs{where} GROUP BY {field}"))
+                           for field in ("status", "backend", "tool_name")}
+                counts = conn.execute(
+                    "SELECT COUNT(*), SUM(status='COMPLETED' AND date(finished_at, 'localtime')=?), "
+                    "SUM(status='FAILED' AND date(COALESCE(finished_at, created_at), 'localtime')=?), "
+                    "SUM(datetime(created_at)>=datetime(?)) FROM jobs" + where, (today, today, since)
+                ).fetchone()
+        status = grouped["status"]
+        return {"status": status, "backend": grouped["backend"], "tool": grouped["tool_name"], "totals": {
+            "total_jobs": counts[0], "completed_today": counts[1] or 0, "failed_today": counts[2] or 0,
+            "created_last_24h": counts[3] or 0, "running_jobs": status.get("RUNNING", 0),
+            "pending_jobs": status.get("PENDING", 0),
+            "active_jobs": status.get("RUNNING", 0) + status.get("PENDING", 0),
+            "tools_seen": len(grouped["tool_name"]), "backends_seen": len(grouped["backend"])}}
+
+    return _retry_registry_operation(query, description="summarize jobs")
+
+
+def child_job_counts(
+    job: Job, *, registry_path: Path | None = None, include_descendants: bool = False
+) -> dict[str, int]:
+    """Count child outcomes, optionally including all legacy/registered descendants."""
+    counts: dict[str, int] = {}
+    if registry_access_disabled():
+        return counts
+    if include_descendants:
+        def family_counts() -> dict[str, int]:
+            with _registry_lock(registry_path), _connect(registry_path) as conn:
+                return dict(conn.execute(
+                    _JOB_FAMILY_CTE + """
+                    SELECT j.status, COUNT(*) FROM jobs j
+                    JOIN family f ON j.job_id = f.job_id
+                    WHERE j.job_id != ? GROUP BY j.status""",
+                    (job.id, job.id),
+                ))
+
+        return _retry_registry_operation(family_counts, description="count descendant jobs")
+    if not (
+        job.metadata.get("child_job_ids")
+        or job.metadata.get("child_run_directories")
+        or job.metadata.get("job_kind") == "execution_graph"
+    ):
+        return counts
+
+    def query():
+        with _registry_lock(registry_path), _connect(registry_path) as conn:
+            return dict(
+                conn.execute(
+                    "SELECT status, COUNT(*) FROM jobs WHERE json_extract(metadata_json, '$.parent_job_id')=? GROUP BY status",
+                    (job.id,),
+                )
+            )
+
+    counts.update(_retry_registry_operation(query, description="count child jobs"))
+    if not counts and job.metadata.get("child_job_ids"):
+        # Older campaigns did not persist parent_job_id on child rows.
+        def legacy():
+            result: dict[str, int] = {}
+            ids = list(dict.fromkeys(job.metadata["child_job_ids"]))
+            with _registry_lock(registry_path), _connect(registry_path) as conn:
+                for start in range(0, len(ids), 500):
+                    batch = ids[start : start + 500]
+                    for status, count in conn.execute(
+                        "SELECT status,COUNT(*) FROM jobs WHERE job_id IN ("
+                        + ",".join("?" for _ in batch)
+                        + ") GROUP BY status",
+                        batch,
+                    ):
+                        result[status] = result.get(status, 0) + count
+            return result
+
+        counts.update(_retry_registry_operation(legacy, description="count legacy child jobs"))
+    return counts

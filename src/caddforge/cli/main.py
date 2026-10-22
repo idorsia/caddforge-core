@@ -25,12 +25,14 @@ from caddforge.core.execution import (
 )
 from caddforge.core.env_pack import create_env_pack
 from caddforge.core.job_registry import DEFAULT_REGISTRY_PATH, record_job
-from caddforge.core.status_refresh import refresh_job_status
+from caddforge.core.status_refresh import refresh_job_status, refresh_child_jobs_status
 from caddforge.core.runtime_helpers import normalize_registry_path as normalize_registry_path_shared
 from caddforge.plugins import discover_tools, get_tool
 from caddforge.core.job import JobStatus
 from caddforge.core.job_registry import get_job, list_jobs
-from caddforge.core.job_logs import LogCursor, job_log_sources
+from caddforge.core.job_logs import LogCursor, job_log_sources, iter_job_log_sources
+from caddforge.core.job_restart import rebase_restart_bound_paths as _rebase_restart_bound_paths
+from caddforge.core.lifecycle import JobPreparationError
 from caddforge.tools.backend_check import BackendCheckConfig, BackendCheckWorkflow
 
 app = typer.Typer(help="CADDForge CLI (skeleton).")
@@ -454,6 +456,7 @@ def status(job_id: str) -> None:
 @app.command()
 def logs(
     job_id: str,
+    registry_path: Optional[Path] = None,
     follow: bool = typer.Option(
         False,
         "--follow",
@@ -472,7 +475,7 @@ def logs(
     Args:
         job_id: Job identifier to query.
     """
-    job = get_job(job_id)
+    job = get_job(job_id, registry_path=registry_path) if registry_path else get_job(job_id)
     if job is None:
         typer.echo(f"No job found with id {job_id}")
         raise typer.Exit(code=1)
@@ -484,10 +487,10 @@ def logs(
         found = False
         for source, label in job_log_sources(job).items():
             try:
-                content = source.read_text(encoding="utf-8", errors="replace")
-                for line in content.splitlines(keepends=True):
-                    rendered = f"[{label}] {line}" if label else line
-                    typer.echo(rendered, nl=not line.endswith(("\n", "\r")))
+                with source.open(encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        rendered = f"[{label}] {line}" if label else line
+                        typer.echo(rendered, nl=not line.endswith(("\n", "\r")))
                 found = True
             except FileNotFoundError:
                 continue
@@ -498,30 +501,42 @@ def logs(
             raise typer.Exit(code=1)
         return
 
-    _follow_log(job_id, log_path, poll_interval=poll_interval)
+    _follow_log(job_id, log_path, poll_interval=poll_interval, registry_path=registry_path)
 
 
-def _follow_log(job_id: str, log_path: Path, *, poll_interval: float) -> None:
+def _follow_log(job_id: str, log_path: Path, *, poll_interval: float, registry_path: Path | None = None) -> None:
     """Use the parent as a live driver stream for every declared child log."""
     cursors: dict[Path, LogCursor] = {}
     unavailable: set[Path] = set()
     terminal_since: float | None = None
     last_activity: float | None = None
     sources = {log_path: ""}
+    terminal_sources = set()
+    backlog = False
+    child_refresh_offset = 0
 
     try:
         while True:
             terminal, current = False, None
             try:
-                current = get_job(job_id)
+                current = get_job(job_id, registry_path=registry_path) if registry_path else get_job(job_id)
                 if current is not None:
-                    sources = job_log_sources(current)
-                    _maybe_refresh_status_from_backend(current)
+                    declared = list(iter_job_log_sources(current))
+                    sources = {source.path: source.label for source in declared}
+                    terminal_sources = {source.path for source in declared if source.terminal}
+                    if not backlog:
+                        _maybe_refresh_status_from_backend(current, registry_path=registry_path, allow_legacy_finalizer=False)
                     terminal = current.status in {
                         JobStatus.COMPLETED,
                         JobStatus.FAILED,
                         JobStatus.CANCELLED,
                     }
+                    if current.metadata.get("child_run_directories") or current.metadata.get("child_job_ids"):
+                        if not backlog:
+                            child_refresh_offset = refresh_child_jobs_status(current, registry_path=registry_path, offset=child_refresh_offset)
+                        from caddforge.core.job_registry import child_job_counts
+                        counts = child_job_counts(current, registry_path=registry_path)
+                        terminal = terminal and not (counts.get("PENDING", 0) + counts.get("RUNNING", 0))
             except Exception as exc:  # noqa: BLE001 - monitoring must be resilient
                 if not unavailable:
                     typer.echo(
@@ -531,9 +546,11 @@ def _follow_log(job_id: str, log_path: Path, *, poll_interval: float) -> None:
 
             read_succeeded, emitted = False, False
             read_failed = False
+            backlog = False
             for source, label in sources.items():
                 try:
-                    lines = cursors.setdefault(source, LogCursor()).read(source, final=terminal)
+                    lines = cursors.setdefault(source, LogCursor()).read(source, final=terminal or source in terminal_sources, max_bytes=64 * 1024)
+                    backlog |= cursors[source].offset < source.stat().st_size
                     read_succeeded = True
                     if source in unavailable:
                         typer.echo(f"Log share available again: {source}", err=True)
@@ -553,6 +570,8 @@ def _follow_log(job_id: str, log_path: Path, *, poll_interval: float) -> None:
                         )
                         unavailable.add(source)
             read_succeeded = read_succeeded and not read_failed
+            if backlog:
+                continue  # Drain bounded chunks before polling the scheduler again.
             now = time.monotonic()
             if emitted:
                 last_activity = now
@@ -769,7 +788,7 @@ def _submit_prepared_workflow(
             prepared_job_callback=prepared_job_callback,
             input_ports=tuple(input_ports),
         )
-    except ValueError as exc:
+    except (ValueError, JobPreparationError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
@@ -786,155 +805,6 @@ def _persist_workflow_config(workflow, cfg: BaseConfig, run_dir: Path) -> None:
     """Rewrite the prepared workflow config after restart-time path rebasing."""
     del workflow
     persist_config_shared(cfg, run_dir)
-
-
-def _copy_restart_input_path(
-    path: Path,
-    *,
-    old_run_dir: Path,
-    new_run_dir: Path,
-    copied_paths: dict[Path, Path],
-) -> tuple[Path, bool]:
-    """Copy one old-run-bound path into the restarted run directory when needed."""
-    candidate = path.expanduser()
-    resolved = candidate.resolve(strict=False)
-    try:
-        relative = resolved.relative_to(old_run_dir)
-    except ValueError:
-        return path, False
-
-    if resolved in copied_paths:
-        return copied_paths[resolved], True
-
-    if not resolved.exists():
-        raise FileNotFoundError(
-            f"Restart input path no longer exists: {resolved}. The restarted job still depends on files from {old_run_dir}."
-        )
-
-    target = (new_run_dir / relative).resolve()
-    if resolved.is_dir():
-        if target.exists():
-            shutil.rmtree(target, ignore_errors=True)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(resolved, target)
-    else:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(resolved, target)
-    copied_paths[resolved] = target
-    return target, True
-
-
-def _rebase_restart_value(
-    value,
-    *,
-    old_run_dir: Path,
-    new_run_dir: Path,
-    copied_paths: dict[Path, Path],
-):
-    """Recursively rewrite config values that still point into the old run directory."""
-    if isinstance(value, Path):
-        return _copy_restart_input_path(
-            value,
-            old_run_dir=old_run_dir,
-            new_run_dir=new_run_dir,
-            copied_paths=copied_paths,
-        )
-
-    if isinstance(value, PydanticModel):
-        changed = False
-        for field_name in value.__class__.model_fields:
-            current = getattr(value, field_name)
-            updated, field_changed = _rebase_restart_value(
-                current,
-                old_run_dir=old_run_dir,
-                new_run_dir=new_run_dir,
-                copied_paths=copied_paths,
-            )
-            if field_changed:
-                setattr(value, field_name, updated)
-                changed = True
-        return value, changed
-
-    if isinstance(value, list):
-        changed = False
-        updated_items = []
-        for item in value:
-            updated_item, item_changed = _rebase_restart_value(
-                item,
-                old_run_dir=old_run_dir,
-                new_run_dir=new_run_dir,
-                copied_paths=copied_paths,
-            )
-            updated_items.append(updated_item)
-            changed = changed or item_changed
-        return (updated_items if changed else value), changed
-
-    if isinstance(value, tuple):
-        changed = False
-        updated_items = []
-        for item in value:
-            updated_item, item_changed = _rebase_restart_value(
-                item,
-                old_run_dir=old_run_dir,
-                new_run_dir=new_run_dir,
-                copied_paths=copied_paths,
-            )
-            updated_items.append(updated_item)
-            changed = changed or item_changed
-        return (tuple(updated_items) if changed else value), changed
-
-    if isinstance(value, dict):
-        changed = False
-        updated_items = {}
-        for key, item in value.items():
-            updated_item, item_changed = _rebase_restart_value(
-                item,
-                old_run_dir=old_run_dir,
-                new_run_dir=new_run_dir,
-                copied_paths=copied_paths,
-            )
-            updated_items[key] = updated_item
-            changed = changed or item_changed
-        return (updated_items if changed else value), changed
-
-    if isinstance(value, set):
-        changed = False
-        updated_items = []
-        for item in value:
-            updated_item, item_changed = _rebase_restart_value(
-                item,
-                old_run_dir=old_run_dir,
-                new_run_dir=new_run_dir,
-                copied_paths=copied_paths,
-            )
-            updated_items.append(updated_item)
-            changed = changed or item_changed
-        return (set(updated_items) if changed else value), changed
-
-    return value, False
-
-
-def _rebase_restart_bound_paths(
-    cfg: BaseConfig,
-    *,
-    old_run_dir: Path,
-    new_run_dir: Path,
-) -> bool:
-    """Copy config-referenced files from the old run into the restarted run."""
-    copied_paths: dict[Path, Path] = {}
-    changed = False
-    for field_name in cfg.__class__.model_fields:
-        current = getattr(cfg, field_name)
-        updated, field_changed = _rebase_restart_value(
-            current,
-            old_run_dir=old_run_dir,
-            new_run_dir=new_run_dir,
-            copied_paths=copied_paths,
-        )
-        if field_changed:
-            setattr(cfg, field_name, updated)
-            changed = True
-    return changed
 
 
 def _restart_recorded_job(
@@ -1147,14 +1017,15 @@ def _build_backend(
         raise typer.BadParameter(str(exc)) from exc
 
 
-def _maybe_refresh_status_from_backend(job) -> None:
+def _maybe_refresh_status_from_backend(job, *, registry_path: Path | None = None, allow_legacy_finalizer: bool = True) -> None:
     """If job is managed by a backend with live status, update the registry.
 
     Args:
         job: Job instance to refresh.
     """
     try:
-        refresh_job_status(job, registry_path=DEFAULT_REGISTRY_PATH)
+        options = {} if allow_legacy_finalizer else {"allow_legacy_finalizer": False}
+        refresh_job_status(job, registry_path=registry_path or DEFAULT_REGISTRY_PATH, **options)
     except Exception as exc:  # pragma: no cover - defensive for missing backend binaries
         typer.echo(f"Warning: could not refresh job status: {exc}", err=True)
 

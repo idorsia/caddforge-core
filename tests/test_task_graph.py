@@ -66,6 +66,34 @@ def test_graph_reduces_success_and_failed_pilot(tmp_path, fail):
     assert all((Path(t.job.run_directory) / "metadata.json").exists() for t in tasks)
 
 
+def test_family_export_is_owned_by_parent_including_reused_children(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root, tasks, final = graph(tmp_path / "jobs", fail=True)
+    root.metadata.update(results_export_include_children=True, submission_cwd=str(tmp_path), job_name="family")
+    final.config.export_results = True
+    # The existing fixture deliberately shares config objects between tasks.
+    for task in tasks:
+        task.job.run_directory = root.run_directory / task.job.id
+    submit_task_graph(root, tasks, final)
+    assert final.config.export_results is True
+    assert len(list(tmp_path.glob("family*"))) == 1
+    assert (tmp_path / "family/pilot/results.json").is_file()
+    for task in tasks:
+        metadata = json.loads((task.job.run_directory / "metadata.json").read_text())
+        assert metadata["metadata"]["export_results"] is False
+        # Simulate older completed child metadata reappearing on resume.
+        persist_result(task.job, Result(task.job.id, "dummy", JobStatus.COMPLETED), registry_path=final.config.registry_path)
+        metadata["status"] = "COMPLETED"
+        metadata["metadata"]["export_results"] = True
+        (task.job.run_directory / "metadata.json").write_text(json.dumps(metadata))
+    submit_task_graph(root, tasks, final)
+    assert read_task_result(root).status == JobStatus.COMPLETED
+    assert len(list(tmp_path.glob("family*"))) == 1
+    assert all(json.loads((t.job.run_directory / "metadata.json").read_text())["metadata"]["export_results"] is False for t in tasks)
+    from caddforge.core.job_registry import get_job
+    assert all(get_job(t.job.id, registry_path=final.config.registry_path).metadata["export_results"] is False for t in tasks)
+
+
 def test_slurm_submits_all_nodes_with_native_dependencies(tmp_path, monkeypatch):
     root, tasks, final = graph(tmp_path, backend="slurm")
     calls = []

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
 import shutil
 import time
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +16,48 @@ def _wait_until(predicate, *, timeout: float = 2.0) -> None:
             return
         time.sleep(0.01)
     raise AssertionError("condition was not met before timeout")
+
+
+def test_publication_hook_waits_for_verified_dependencies_and_owns_snapshot(tmp_path, monkeypatch):
+    source = tmp_path / "source.json"
+    source.write_text("committed generation")
+    data = tmp_path / "checkpoint"
+    data.write_text("state")
+    destination = tmp_path / "published"
+    published = []
+    real_copy = ArtifactSyncQueue._copy_atomically
+    available = False
+
+    def copy(src, dst):
+        if not available:
+            raise OSError("share offline")
+        real_copy(src, dst)
+
+    def on_published(item):
+        assert item.source.read_bytes() == item.destination.read_bytes()
+        assert item.error is None
+        published.append(item.destination.name)
+        if item.destination.name == "commit.json":
+            assert (destination / "checkpoint").read_text() == "state"
+            raise OSError("cleanup denied")  # Must not stop subsequent publications.
+
+    monkeypatch.setattr(ArtifactSyncQueue, "_copy_atomically", staticmethod(copy))
+    queue = ArtifactSyncQueue(on_published=on_published)
+    monkeypatch.setattr(queue, "start", lambda: None)
+    queue.enqueue_files([(data, destination / "checkpoint")])
+    queue.enqueue_snapshot(
+        source, destination / "commit.json", snapshot_directory=tmp_path / ".snapshots",
+        depends_on=[destination / "checkpoint"],
+    )
+    queue._copy_pending_once()
+    assert not published
+    source.write_text("uncommitted producer generation")
+    queue.enqueue_files([(source, destination / "later.json")])
+    available = True
+    assert queue.finalize().complete
+    assert set(published) == {"checkpoint", "commit.json", "later.json"}
+    assert (destination / "commit.json").read_text() == "committed generation"
+    assert not list((tmp_path / ".snapshots").glob("*/*"))
 
 
 def test_artifact_sync_retries_without_blocking_producer(
@@ -309,3 +351,85 @@ def test_owned_snapshot_remains_available_after_failed_final_publication(tmp_pat
     report = queue.finalize()
     assert not report.complete
     assert report.pending[0].source.read_text() == "checkpoint record"
+
+
+def test_pinned_journal_advances_during_continuous_production(tmp_path, monkeypatch):
+    import json
+
+    source = tmp_path / "journal.json"
+    target = tmp_path / "share/journal.json"
+    published = []
+    queue = ArtifactSyncQueue(
+        on_published=lambda item: (
+            published.append(json.loads(item.source.read_text())["step"])
+            if item.destination == target
+            else None
+        )
+    )
+    monkeypatch.setattr(queue, "start", lambda: None)
+    real_copy = queue._copy_atomically
+
+    def produce(step):
+        data = tmp_path / f"data-{step}"
+        data.write_text(str(step))
+        queue.enqueue_files([(data, tmp_path / "share" / data.name)])
+        source.write_text(json.dumps({"step": step}))
+        queue.enqueue_snapshot(
+            source,
+            target,
+            snapshot_directory=tmp_path / ".snapshots",
+            depends_on=[tmp_path / "share" / data.name],
+            preserve_pending=True,
+        )
+        assert len([p for p in queue.report.pending if p.destination == target]) <= 2
+
+    latest = 1
+    producing = True
+
+    def copy(src, dst):
+        nonlocal latest
+        real_copy(src, dst)
+        if producing and dst.name.startswith("data-") and latest < 12:
+            latest += 1
+            produce(latest)
+
+    monkeypatch.setattr(queue, "_copy_atomically", copy)
+    produce(1)
+    for _ in range(10):
+        queue._copy_pending_once()
+    assert len(published) >= 5
+    assert published == sorted(set(published))
+    producing = False
+    assert queue.finalize().complete
+    assert json.loads(target.read_text())["step"] == latest
+    assert not list((tmp_path / ".snapshots").glob("*/*"))
+
+
+def test_maintenance_runs_when_idle_and_retries_at_finalize(tmp_path):
+    import threading
+    from contextvars import ContextVar
+
+    observed = ContextVar("worker-context", default="missing")
+    observed.set("current-job")
+    first, recovered = threading.Event(), threading.Event()
+    calls = []
+
+    def maintain():
+        calls.append(observed.get())
+        first.set()
+        if len(calls) > 1:
+            recovered.set()
+        return len(calls) > 1
+
+    queue = ArtifactSyncQueue(interval_seconds=0.01, on_maintenance=maintain)
+    queue.start()
+    assert first.wait(2) and recovered.wait(2)
+    assert queue.finalize().complete
+    assert set(calls) == {"current-job"}
+
+    attempts = []
+    final = ArtifactSyncQueue(
+        interval_seconds=0.01, on_maintenance=lambda: attempts.append(1) or len(attempts) >= 3
+    )
+    assert final.finalize().complete
+    assert len(attempts) == 3

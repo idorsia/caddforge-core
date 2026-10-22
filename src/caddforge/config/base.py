@@ -44,6 +44,9 @@ class BaseConfig(BaseModel):
     slurm_setup_commands: list[str] = Field(default_factory=list)
     job_name: str | None = None
     export_results: bool = False
+    progress_update_interval_seconds: float = Field(5, gt=0, description="Minimum interval between measured stage reports.")
+    heartbeat_interval_seconds: float = Field(30, gt=0, description="Quiet-worker activity heartbeat interval.")
+    log_sync_interval_seconds: float = Field(30, gt=0, description="Scratch log and progress copy-back interval.")
     slurm_nodes: int = 1
     slurm_ntasks: int = 1
     slurm_cpus_per_task: int = 1

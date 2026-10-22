@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from caddforge.config import BaseConfig
+
 from .artifacts import InputPort
-from .execution import BackendOptions, build_backend, prepare_callable_job, prepare_runtime_callable
+from .execution import BackendOptions, build_backend, persist_config, prepare_callable_job, prepare_runtime_callable
 from .execution_state import (
     TERMINAL,
     ExecutionUncertainError,
@@ -23,7 +25,7 @@ from .execution_state import (
 )
 from .filesystem import atomic_write_json
 from .job import Job, JobStatus
-from .job_registry import record_job
+from .job_registry import get_job, record_job
 from .lifecycle import persist_result
 from .result import Result
 from .runtime_context import RuntimeContext, invoke_workflow_callable
@@ -196,6 +198,12 @@ def submit_task_graph(
         for task in [*tasks, finalizer]:
             task.job.backend = parent.backend
             _reload(task.job)
+            if task.job.id != parent.id and parent.metadata.get("results_export_include_children"):
+                task.config = task.config.model_copy(update={"export_results": False})
+                task.job.metadata["export_results"] = False
+                task.job.save_metadata(Path(task.job.run_directory) / "metadata.json")
+                persist_config(task.config, Path(task.job.run_directory))
+                record_job(task.job, registry_path=task.config.registry_path)
             previous = read_task_result(task.job)
             if previous is not None and previous.status == JobStatus.COMPLETED:
                 continue
@@ -204,6 +212,11 @@ def submit_task_graph(
                 continue
             begin_attempt(task.job)
             task.job.metadata.update(parent_job_id=parent.id if task.job.id != parent.id else None)
+            if parent.backend == "local" and task.job.id != parent.id:
+                # These tasks execute synchronously inside the coordinator's process group.
+                task.job.metadata["local_coordinator_job_id"] = parent.id
+            else:
+                task.job.metadata.pop("local_coordinator_job_id", None)
             prepare_callable_job(
                 task.job,
                 task.config,
@@ -293,20 +306,37 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
             str(parent.run_directory),
             *parent.metadata.get("child_run_directories", {}).values(),
         ]
-        for path in paths:
+        # Legacy coordinators declare child IDs without a directory map.
+        for identifier in parent.metadata.get("child_job_ids", []):
+            child = get_job(identifier, registry_path=config.registry_path)
+            if child is not None and child.run_directory is not None:
+                paths.append(str(child.run_directory))
+        for path in dict.fromkeys(paths):
             metadata = Path(path) / "metadata.json"
             if not metadata.exists():
                 continue
             job = Job.from_metadata_dict(json.loads(metadata.read_text()))
             restore_handle(job)
+            if job.status in TERMINAL:
+                continue
             result = read_task_result(job)
-            if result is not None or job.status in TERMINAL:
+            if result is not None and result.status in TERMINAL:
                 continue
             backend = build_backend(job.backend, config)
             if backend.restore_handle(job) is not None:
                 backend.cancel_job(job)
-            elif job.id == parent.id and read_state(job).get("phase") == "running":
-                raise RuntimeError("Synchronous local execution has no cancellable process handle")
+            elif (
+                job.backend == "local"
+                and job.metadata.get("local_coordinator_job_id") == parent.id
+                and parent.status == JobStatus.CANCELLED
+            ):
+                # The verified coordinator handle owns this synchronous child.
+                pass
+            elif job.status == JobStatus.RUNNING or read_state(job).get("phase") in {"running", "submitting", "uncertain"}:
+                raise RuntimeError(f"Cannot verify a cancellable process handle for {job.id}")
+            committed = read_task_result(job)
+            if committed is not None and committed.status in TERMINAL:
+                continue
             if read_state(job):
                 set_phase(job, "cancelled", status=JobStatus.CANCELLED.value)
             job.status, job.finished_at = JobStatus.CANCELLED, datetime.now(timezone.utc)

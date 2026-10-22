@@ -1,308 +1,245 @@
-"""Helpers for exporting job results to a submission directory."""
+"""Verified, repeatable exports of standalone jobs and declared job families."""
 
 from __future__ import annotations
 
 import json
 import logging
-import shutil
 import re
 from pathlib import Path
+from typing import Any
 
-from .job import Job
-from .filesystem import atomic_write_json
+from .execution_state import submission_lock
+from .filesystem import atomic_write_json, copy_verified, file_sha256
+from .job import Job, JobStatus
 
 logger = logging.getLogger(__name__)
-
-
 _SUFFIX_RE = re.compile(r"^(?P<base>.+)_(?P<idx>\d+)$")
+_TERMINAL = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+
+
+def _json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise TypeError(f"Invalid export metadata: {path}")
+    return value
 
 
 def should_auto_export_results(job: Job) -> bool:
-    """Return whether a job opted in to automatic result export."""
-    metadata = job.metadata if isinstance(job.metadata, dict) else {}
-    value = metadata.get("export_results")
-    if value is None and job.run_directory:
-        value = _read_export_results_from_metadata(Path(job.run_directory))
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    return False
+    """Honor opt-in and defer family export until its parent finishes."""
+    metadata = dict(job.metadata)
+    if job.run_directory:
+        try:
+            metadata = {
+                **_json(Path(job.run_directory) / "metadata.json").get("metadata", {}),
+                **metadata,
+            }
+        except (OSError, ValueError, TypeError):
+            logger.debug("Export metadata temporarily unavailable", exc_info=True)
+    if metadata.get("results_export_include_children") and job.status not in _TERMINAL:
+        return False
+    value = metadata.get("export_results", False)
+    return (
+        value
+        if isinstance(value, bool)
+        else str(value).strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
+def _export_path(root: Path, relative: str) -> Path:
+    path = Path(relative)
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        raise ValueError("Invalid relative export path")
+    result = root / path
+    if not result.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Export path escapes its destination")
+    return result
+
+
+def _components(job: Job, root: Path) -> list[tuple[str, Path, dict[str, Any]]]:
+    entries = [("", root, {"job_id": job.id, "status": job.status.value})]
+    if not job.metadata.get("results_export_include_children"):
+        return entries
+    names: set[str] = set()
+    for identifier, raw_directory in job.metadata.get("child_run_directories", {}).items():
+        directory = Path(raw_directory).resolve()
+        if directory == root or not directory.is_relative_to(root):
+            raise ValueError("Declared export child must belong to its parent directory")
+        name = directory.relative_to(root).as_posix()
+        if name in names or (root / "results" / name).exists():
+            raise ValueError("Child export destination conflicts with other results")
+        names.add(name)
+        payload = _json(directory / "metadata.json")
+        if payload and (
+            payload.get("job_id") != identifier
+            or payload.get("metadata", {}).get("parent_job_id") != job.id
+        ):
+            raise ValueError("Cannot verify export child ownership")
+        status = payload.get("status", "MISSING")
+        available = status in {s.value for s in _TERMINAL}
+        info = {"job_id": identifier, "status": status, "available": available}
+        if not available:
+            # A scheduler may cancel a dependency-blocked child before its
+            # worker can write terminal metadata. Export the parent's evidence
+            # and other finished children, without reading a possibly live tree.
+            info["unavailable_reason"] = (
+                "Child has no confirmed terminal metadata; files were not copied"
+            )
+        entries.append((name, directory, info))
+    return entries
+
+
+def _files(entries: list[tuple[str, Path, dict[str, Any]]]) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    for prefix, directory, info in entries:
+        if info.get("available") is False:
+            continue
+        results = directory / "results"
+        sources = list(results.rglob("*")) if results.exists() else []
+        sources += [directory / name for name in ("stdout.log", "stderr.log", "worker.log")]
+        for source in sources:
+            if source.is_symlink():
+                raise ValueError("Export sources must not contain symlinks")
+            if not source.is_file():
+                continue
+            if not source.resolve().is_relative_to(directory):
+                raise ValueError("Export source escapes its job directory")
+            relative = (
+                source.relative_to(results) if source.is_relative_to(results) else Path(source.name)
+            )
+            name = (Path(prefix) / relative).as_posix()
+            if name in files:
+                raise ValueError("Duplicate export artifact destination")
+            files[name] = source
+    return files
 
 
 def export_results(job: Job, *, submission_cwd_fallback: Path | str | None = None) -> Path | None:
-    """Copy results directory into the submission cwd using a stable naming scheme.
+    """Export to a reserved destination, retrying copies there on later calls.
 
-    Args:
-        job: Job whose results should be exported.
-        submission_cwd_fallback: Optional export destination to use when the job
-            does not record a submission cwd, for example for GUI-launched jobs
-            later exported manually from the CLI.
-
-    Returns:
-        Path | None: Destination path if exported, otherwise None.
+    Parent-owned family exports include declared terminal children in separate
+    subdirectories. Canonical records retain their original provenance paths;
+    export_index.json maps job identities to the copied files. Partial exports
+    are explicitly marked incomplete and never allocate new sibling targets.
     """
     if not job.run_directory:
         return None
-
-    run_dir = Path(job.run_directory)
-    submission_cwd = job.metadata.get("submission_cwd")
-    if not submission_cwd:
-        submission_cwd = _read_submission_cwd_from_metadata(run_dir)
-        if not submission_cwd:
-            if submission_cwd_fallback is None:
-                return None
-            submission_cwd = str(Path(submission_cwd_fallback).expanduser().resolve())
-    marker = run_dir / "results_export.json"
-    if marker.exists():
-        return _backfill_logs_for_existing_export(job, run_dir, marker)
-    metadata_path = run_dir / "metadata.json"
-    if metadata_path.exists():
-        try:
-            data = json.loads(metadata_path.read_text(encoding="utf-8"))
-            meta = data.get("metadata", {})
-            if meta.get("results_exported"):
-                return _backfill_logs_for_existing_export(job, run_dir, marker, metadata=meta)
-        except Exception:
-            logger.debug("Failed to read metadata.json for export check.", exc_info=True)
-    results_dir = run_dir / "results"
-    if not results_dir.exists():
+    root = Path(job.run_directory).resolve()
+    if not root.is_dir():
         return None
-
-    dest_root = Path(str(submission_cwd)).expanduser()
-    if not dest_root.exists():
-        logger.warning("Submission cwd does not exist: %s", dest_root)
-        return None
-
-    job_name = job.metadata.get("job_name")
-    section = job.metadata.get("section") or "tool"
-    if job_name:
-        target = _resolve_named_target(dest_root, str(job_name))
-    else:
-        base = f"caddforge_{section}_{job.tool_name}"
-        target = _resolve_indexed_target(dest_root, base)
-
     try:
-        shutil.copytree(results_dir, target)
-        _copy_run_logs(run_dir, target)
-        atomic_write_json(marker, {"exported_to": str(target), "exported_at": _now_iso()})
-        if metadata_path.exists():
-            try:
-                data = json.loads(metadata_path.read_text(encoding="utf-8"))
-                meta = data.get("metadata", {})
-                meta["results_exported"] = True
-                meta["results_export_path"] = str(target)
-                data["metadata"] = meta
-                atomic_write_json(metadata_path, data)
-            except Exception:
-                logger.debug("Failed to update metadata.json after export.", exc_info=True)
-    except Exception as exc:
-        # On some shared filesystems, chmod/copystat is forbidden. copytree
-        # may fail although regular file writes are allowed.
-        if _contains_operation_not_permitted(exc):
-            logger.warning(
-                "Metadata-preserving export failed for %s; retrying without metadata copy.",
-                target,
-            )
-            logger.debug("Export metadata copy failure details.", exc_info=True)
-            try:
-                if target.exists():
-                    shutil.rmtree(target, ignore_errors=True)
-                _copytree_without_metadata(results_dir, target)
-                _copy_run_logs_without_metadata(run_dir, target)
-                marker.write_text(
-                    f'{{"exported_to": "{target}", "exported_at": "{_now_iso()}", "mode": "no-metadata"}}',
-                    encoding="utf-8",
-                )
-                if metadata_path.exists():
-                    try:
-                        data = json.loads(metadata_path.read_text(encoding="utf-8"))
-                        meta = data.get("metadata", {})
-                        meta["results_exported"] = True
-                        meta["results_export_path"] = str(target)
-                        data["metadata"] = meta
-                        atomic_write_json(metadata_path, data)
-                    except Exception:
-                        logger.debug(
-                            "Failed to update metadata.json after fallback export.", exc_info=True
+        with submission_lock(root, lock_name=".results-export.lock"):
+            metadata = {**_json(root / "metadata.json").get("metadata", {}), **job.metadata}
+            job.metadata.update(metadata)
+            family = bool(metadata.get("results_export_include_children"))
+            if family and job.status not in _TERMINAL:
+                return None
+            marker = root / "results_export.json"
+            previous = _json(marker)
+            cwd = metadata.get("submission_cwd") or submission_cwd_fallback
+            reserved = previous.get("exported_to") or metadata.get("results_export_path")
+            if not reserved and (not cwd or not (root / "results").is_dir()):
+                return None
+            entries = _components(job, root)
+            files = _files(entries)
+            if family and "export_index.json" in files:
+                raise ValueError("Reserved export index conflicts with results")
+            if reserved:
+                target = Path(reserved).expanduser().resolve()
+            else:
+                destination = Path(cwd).expanduser().resolve()
+                if not destination.is_dir():
+                    logger.warning("Submission cwd does not exist: %s", destination)
+                    return None
+                with submission_lock(destination, lock_name=".caddforge-export.lock"):
+                    name = metadata.get("job_name")
+                    target = (
+                        _resolve_named_target(destination, str(name))
+                        if name
+                        else _resolve_indexed_target(
+                            destination,
+                            f"caddforge_{metadata.get('section') or 'tool'}_{job.tool_name}",
                         )
-                return target
-            except Exception:
-                logger.exception("Failed fallback export to %s", target)
-                return None
-        logger.exception("Failed to export results to %s", target)
-        return None
-    return target
-
-
-def _read_submission_cwd_from_metadata(run_dir: Path) -> str | None:
-    """Best-effort fallback to recover submission_cwd from metadata.json."""
-    metadata_path = run_dir / "metadata.json"
-    if not metadata_path.exists():
-        return None
-    try:
-        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    metadata = payload.get("metadata", {})
-    submission_cwd = metadata.get("submission_cwd")
-    if not submission_cwd:
-        return None
-    return str(submission_cwd)
-
-
-def _read_export_results_from_metadata(run_dir: Path) -> object | None:
-    """Best-effort fallback to recover export_results from metadata.json."""
-    metadata_path = run_dir / "metadata.json"
-    if not metadata_path.exists():
-        return None
-    try:
-        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    metadata = payload.get("metadata", {})
-    if not isinstance(metadata, dict):
-        return None
-    return metadata.get("export_results")
-
-
-def _backfill_logs_for_existing_export(
-    job: Job,
-    run_dir: Path,
-    marker_path: Path,
-    *,
-    metadata: dict | None = None,
-) -> Path | None:
-    """Sync existing export target with current run outputs.
-
-    This keeps export idempotent while allowing new/updated artifacts from
-    `run_dir/results` (plus stdout/stderr logs) to appear in previously
-    exported targets. This is required for detached workflows that initially
-    export a partial result set and finalize later.
-    """
-    target = _resolve_existing_export_target(marker_path, metadata)
-    if target is None or not target.exists() or not target.is_dir():
-        return None
-    try:
-        results_copied = _sync_results_tree(run_dir / "results", target)
-        logs_copied = _copy_run_logs(run_dir, target, only_missing=False)
-        return target if (results_copied + logs_copied) >= 0 else None
-    except Exception as exc:
-        if _contains_operation_not_permitted(exc):
-            try:
-                results_copied = _sync_results_tree_without_metadata(run_dir / "results", target)
-                logs_copied = _copy_run_logs_without_metadata(run_dir, target, only_missing=False)
-                return target if (results_copied + logs_copied) >= 0 else None
-            except Exception:
-                logger.debug("Failed to backfill logs without metadata copy.", exc_info=True)
-        else:
-            logger.debug("Failed to backfill logs for existing export target.", exc_info=True)
-    return None
-
-
-def _resolve_existing_export_target(
-    marker_path: Path,
-    metadata: dict | None = None,
-) -> Path | None:
-    if metadata:
-        path = metadata.get("results_export_path")
-        if path:
-            return Path(str(path))
-    if marker_path.exists():
-        try:
-            payload = json.loads(marker_path.read_text(encoding="utf-8"))
-            path = payload.get("exported_to")
-            if path:
-                return Path(str(path))
-        except Exception:
-            logger.debug("Failed to parse results_export.json for export target.", exc_info=True)
-    return None
-
-
-def _contains_operation_not_permitted(exc: Exception) -> bool:
-    text = str(exc).lower()
-    return "operation not permitted" in text or "errno 1" in text
-
-
-def _copytree_without_metadata(src: Path, dst: Path) -> None:
-    dst.mkdir(parents=True, exist_ok=False)
-    for path in src.rglob("*"):
-        rel = path.relative_to(src)
-        target = dst / rel
-        if path.is_dir():
+                    )
+                    if target.parent != destination:
+                        raise ValueError("Export job name must be a directory name")
+                    atomic_write_json(
+                        marker, {"exported_to": str(target), "complete": False, "files": {}}
+                    )
+                    target.mkdir()
+            for _, directory, _ in entries:
+                if (
+                    target == directory
+                    or target.is_relative_to(directory / "results")
+                    or directory.is_relative_to(target)
+                ):
+                    raise ValueError("Export destination overlaps canonical job files")
+            owned = previous.get("files", {})
+            state = {"exported_to": str(target), "complete": False, "files": dict(owned)}
+            atomic_write_json(marker, state)
             target.mkdir(parents=True, exist_ok=True)
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target)
-
-
-def _sync_results_tree(results_dir: Path, export_target: Path) -> int:
-    """Copy/overwrite files from results_dir into export_target recursively."""
-    if not results_dir.exists() or not results_dir.is_dir():
-        return 0
-    copied = 0
-    for path in results_dir.rglob("*"):
-        rel = path.relative_to(results_dir)
-        dst = export_target / rel
-        if path.is_dir():
-            dst.mkdir(parents=True, exist_ok=True)
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dst)
-        copied += 1
-    return copied
-
-
-def _sync_results_tree_without_metadata(results_dir: Path, export_target: Path) -> int:
-    """Copy/overwrite files from results_dir into export_target without metadata copy."""
-    if not results_dir.exists() or not results_dir.is_dir():
-        return 0
-    copied = 0
-    for path in results_dir.rglob("*"):
-        rel = path.relative_to(results_dir)
-        dst = export_target / rel
-        if path.is_dir():
-            dst.mkdir(parents=True, exist_ok=True)
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, dst)
-        copied += 1
-    return copied
-
-
-def _copy_run_logs(run_dir: Path, export_target: Path, *, only_missing: bool = False) -> int:
-    """Copy run logs into export target preserving metadata when possible."""
-    copied = 0
-    for log_name in ("stdout.log", "stderr.log"):
-        src = run_dir / log_name
-        if not src.exists() or not src.is_file():
-            continue
-        dst = export_target / log_name
-        if only_missing and dst.exists():
-            continue
-        shutil.copy2(src, dst)
-        copied += 1
-    return copied
-
-
-def _copy_run_logs_without_metadata(
-    run_dir: Path,
-    export_target: Path,
-    *,
-    only_missing: bool = False,
-) -> int:
-    """Copy run logs into export target without preserving metadata."""
-    copied = 0
-    for log_name in ("stdout.log", "stderr.log"):
-        src = run_dir / log_name
-        if not src.exists() or not src.is_file():
-            continue
-        dst = export_target / log_name
-        if only_missing and dst.exists():
-            continue
-        shutil.copyfile(src, dst)
-        copied += 1
-    return copied
+            current: dict[str, str] = {}
+            try:
+                for name, source in files.items():
+                    destination = _export_path(target, name)
+                    copy_verified(source, destination)
+                    current[name] = file_sha256(destination)
+                    state["files"][name] = current[name]
+                if family:
+                    prefixes = [prefix + "/" for prefix, _, _ in entries if prefix]
+                    index = {
+                        "job_id": job.id,
+                        "components": [
+                            {
+                                **info,
+                                "directory": prefix or ".",
+                                "files": sorted(
+                                    n
+                                    for n in files
+                                    if (
+                                        n.startswith(prefix + "/")
+                                        if prefix
+                                        else not any(n.startswith(p) for p in prefixes)
+                                    )
+                                ),
+                            }
+                            for prefix, _, info in entries
+                        ],
+                    }
+                    atomic_write_json(target / "export_index.json", index)
+                    current["export_index.json"] = file_sha256(target / "export_index.json")
+                    state["files"]["export_index.json"] = current["export_index.json"]
+                    unavailable = [
+                        prefix + "/"
+                        for prefix, _, info in entries
+                        if prefix and info.get("available") is False
+                    ]
+                    for name, digest in owned.items():
+                        if any(name.startswith(prefix) for prefix in unavailable):
+                            current[name] = digest
+                            continue
+                        if name not in current:
+                            obsolete = _export_path(target, name)
+                            if obsolete.is_file() and file_sha256(obsolete) == digest:
+                                obsolete.unlink()
+                state.update(complete=True, exported_at=_now_iso(), files=current)
+                atomic_write_json(marker, state)
+            except Exception as error:
+                state["error"] = str(error)
+                atomic_write_json(marker, state)
+                raise
+            job.metadata.update(results_exported=True, results_export_path=str(target))
+            payload = _json(root / "metadata.json")
+            if payload:
+                payload.setdefault("metadata", {}).update(job.metadata)
+                atomic_write_json(root / "metadata.json", payload)
+            return target
+    except Exception:
+        logger.exception(
+            "Failed to export results for %s; a reserved target is reused on retry", job.id
+        )
+        return None
 
 
 def _now_iso() -> str:
