@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import shutil
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -177,12 +178,14 @@ def delete_workflow_job(
     """
     plan = plan_job_deletion(job_id, registry_path=registry_path, runs_root=runs_root)
     staged: list[tuple[Path, Path]] = []
+    cancelled_maintenance: list[Path] = []
     with ExitStack() as locks:
         # Share submission/resume locks. Existing directories only: never create a
         # missing job directory merely to delete its registry entry.
         for directory in sorted({Path(j.run_directory) for j in plan.jobs if j.run_directory}):
             if directory.is_dir() and not directory.is_symlink():
                 locks.enter_context(submission_lock(directory))
+                locks.enter_context(submission_lock(directory, lock_name=".maintenance.lock"))
         plan = plan_job_deletion(job_id, registry_path=registry_path, runs_root=runs_root)
         if delete_files and plan.file_deletion_error:
             raise ValueError(plan.file_deletion_error)
@@ -203,8 +206,19 @@ def delete_workflow_job(
                             ),
                         },
                     )
+            for job in plan.jobs:
+                if job.run_directory and Path(job.run_directory).is_dir():
+                    marker = Path(job.run_directory) / "maintenance_cancelled.json"
+                    if not marker.exists():
+                        atomic_write_json(marker, {"job_id": job.id})
+                        cancelled_maintenance.append(marker)
             delete_job_tree_records(job_id, plan.jobs, registry_path=registry_path)
         except Exception as error:
+            for marker in cancelled_maintenance:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("Could not restore maintenance after failed deletion: %s", marker)
             recovery_paths = []
             for original, quarantine in reversed(staged):
                 try:

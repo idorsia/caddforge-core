@@ -897,6 +897,27 @@ export_results: true
 Manual export remains available through `caddforge export <job-id>` even when automatic export is
 disabled.
 
+Exports commit independently of scientific execution. `results_export.json` records
+`pending`, `running`, `retrying`, `needs_attention` or `complete`, destination,
+verified/total files, pending components and errors. Five immediate copy passes use
+1, 2, 4 and 8 second delays for transient errors. The GUI runs one shared maintenance
+worker per workspace, adopts older partial exports and retries with 30-second to
+five-minute backoff. Without a running GUI/controller, use the CLI to retry manually:
+
+```bash
+caddforge export <job-id> --status  # read-only structured status
+caddforge export <job-id>          # repair the existing reserved destination
+```
+
+A failed copy does not suppress other replicas. Family completion requires every
+expected component; committed result/attempt evidence overrides stale child metadata.
+Permission, missing-input, quota and ownership conflicts require attention. Foreign or
+user-modified files are preserved. Export retries never restart scientific work.
+New GUI tools use the common authenticated export API and Result export panel.
+Core `plan_retirement`/`retire_artifacts` provide reusable, checksummed replacement
+commits and optional cleanup; controller maintenance retries pending retirement.
+Allocated workers use durable files without accessing the SQLite registry.
+
 The registry uses short SQLite transactions with bounded retries for transient locking and I/O
 errors. For large Slurm fan-out runs, prefer placing `registry_path` on POSIX storage with working
 advisory locks. CIFS/SMB/NFS mounts with unreliable locking can leave the registry temporarily

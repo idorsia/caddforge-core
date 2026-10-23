@@ -123,11 +123,38 @@ def persist_result(job: Job, result: Result, *, registry_path: Path | None = Non
     restore_handle(job)
     job.save_metadata(root / "metadata.json")
     record_job(job, registry_path=registry_path)
-    if should_auto_export_results(job):
-        export_results(job)
     if job.metadata.get("attempt_id"):
         set_phase(job, "terminal", status=result.status.value)
+    # Optional exports must never hide a committed result or rerun science.
+    try:
+        if should_auto_export_results(job):
+            export_results(job)
+    except Exception:
+        logger.warning("Optional export needs recovery for %s", job.id, exc_info=True)
     return result
+
+
+def _record_optional_export_recovery(job: Job, context: RuntimeContext) -> None:
+    """Keep worker-local diagnostic evidence without retaining scientific scratch."""
+    if not context.allocated_runtime:
+        return
+    try:
+        if not should_auto_export_results(job):
+            return
+        from .results_export import export_status
+
+        try:
+            report = export_status(job).to_dict()
+        except OSError as error:
+            report = {"state": "pending", "error": str(error)}
+        if report["state"] != "complete":
+            atomic_write_json(
+                context.scratch_dir / f"export-recovery-{job.id}.json",
+                {"job_id": job.id, "run_directory": str(context.run_dir),
+                 "export": report, "metadata": job.metadata},
+            )
+    except Exception:
+        logger.warning("Unable to save optional export recovery for %s", job.id, exc_info=True)
 
 
 def execute_job(
@@ -176,6 +203,7 @@ def execute_job(
                 reporter.stage("publication", summary="Publishing execution evidence")
             reporter.finish(result.status.value.lower())
         saved = persist_result(job, result, registry_path=registry_path)
+        _record_optional_export_recovery(job, context)
         context.finish_persistence()
     except Exception as error:
         # Never let a partially written COMPLETED result authorize reuse.

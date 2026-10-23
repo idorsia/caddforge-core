@@ -126,7 +126,11 @@ def test_family_export_indexes_dependency_blocked_children_without_copying_live_
     payload = json.loads(metadata.read_text())
     payload["status"] = "PENDING"
     metadata.write_text(json.dumps(payload))
-    target = export_results(parent)
+    assert export_results(parent, attempts=1) is None
+    state = json.loads((Path(parent.run_directory) / "results_export.json").read_text())
+    assert state["complete"] is False
+    assert state["pending_components"] == ["replica_1"]
+    target = Path(state["exported_to"])
     assert (target / "pilot/gamd/state.chk").is_file()
     assert not (target / "replica_1").exists()
     index = json.loads((target / "export_index.json").read_text())
@@ -142,7 +146,7 @@ def test_family_refresh_keeps_previous_copies_of_temporarily_unavailable_child(t
     payload = json.loads(metadata.read_text())
     payload["status"] = "PENDING"
     metadata.write_text(json.dumps(payload))
-    assert export_results(parent) == target
+    assert export_results(parent, attempts=1) is None
     assert (target / "replica_1/gamd/state.chk").read_text() == "replica_1"
 
 
@@ -327,6 +331,11 @@ def test_export_results_syncs_new_artifacts_for_existing_export(tmp_path: Path) 
         metadata={"submission_cwd": str(submission), "job_name": "my-job"},
     )
 
+    # Old markers without file hashes cannot establish ownership of a changed
+    # destination. Preserve it until the user resolves the conflict.
+    assert export_results(job) is None
+    assert (target / "results.json").read_text() == '{"status":"RUNNING"}'
+    (target / "results.json").unlink()
     exported = export_results(job)
     assert exported == target
     assert (target / "best_scores.csv").exists()

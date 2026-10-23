@@ -7,7 +7,7 @@ import json
 import shutil
 import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Annotated, Callable, List, Optional
 
 from pydantic import BaseModel as PydanticModel
 import typer
@@ -603,7 +603,10 @@ def _follow_log(job_id: str, log_path: Path, *, poll_interval: float, registry_p
 
 
 @app.command()
-def export(job_id: str) -> None:
+def export(
+    job_id: str,
+    status: Annotated[bool, typer.Option("--status", help="Read export state without copying.")] = False,
+) -> None:
     """Export job results to the submission directory.
 
     Args:
@@ -614,14 +617,20 @@ def export(job_id: str) -> None:
         typer.echo(f"No job found with id {job_id}")
         raise typer.Exit(code=1)
     try:
-        from caddforge.core.results_export import export_results
+        from caddforge.core.results_export import export_results, export_status
 
+        if status:
+            typer.echo(json.dumps(export_status(job).to_dict(), indent=2))
+            return
         target = export_results(job, submission_cwd_fallback=Path.cwd())
     except Exception as exc:  # pragma: no cover - defensive
         typer.echo(f"Export failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     if not target:
-        typer.echo("No export performed (missing submission_cwd, results, or already exported).")
+        report = export_status(job)
+        typer.echo(f"Export {report.state}: {report.error or 'not complete'}. "
+                   f"Verified {report.verified_files}/{report.total_files} files; "
+                   f"destination: {report.destination or 'not reserved'}", err=True)
         raise typer.Exit(code=1)
     typer.echo(f"Exported results to {target}")
 

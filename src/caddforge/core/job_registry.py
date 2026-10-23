@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_status_creation_time ON jobs(status, datetime(created_at), job_id);
 CREATE INDEX IF NOT EXISTS jobs_creation_time ON jobs(datetime(created_at), job_id);
 CREATE INDEX IF NOT EXISTS jobs_parent ON jobs(json_extract(metadata_json, '$.parent_job_id'));
+CREATE TABLE IF NOT EXISTS job_maintenance (
+    job_id TEXT PRIMARY KEY,
+    next_retry_at REAL NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS maintenance_due ON job_maintenance(state, next_retry_at);
 CREATE TABLE IF NOT EXISTS deleted_jobs (
     job_id TEXT PRIMARY KEY,
     deleted_at TEXT NOT NULL
@@ -736,6 +742,7 @@ def delete_job(job_id: str, registry_path: Path | None = None) -> None:
     def _delete() -> None:
         with _registry_lock(registry_path):
             with _connect(registry_path) as conn:
+                conn.execute("DELETE FROM job_maintenance WHERE job_id = ?", (job_id,))
                 conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
                 conn.execute(
                     "INSERT OR IGNORE INTO deleted_jobs VALUES (?, ?)",
@@ -808,6 +815,7 @@ def delete_job_tree_records(
                     "INSERT OR IGNORE INTO deleted_jobs VALUES (?, ?)",
                     [(j.id, deleted_at) for j in current],
                 )
+                conn.executemany("DELETE FROM job_maintenance WHERE job_id = ?", [(j.id,) for j in current])
                 conn.executemany("DELETE FROM jobs WHERE job_id = ?", [(j.id,) for j in current])
 
     _retry_registry_operation(remove, description=f"delete job tree {job_id}")
@@ -895,3 +903,36 @@ def child_job_counts(
 
         counts.update(_retry_registry_operation(legacy, description="count legacy child jobs"))
     return counts
+
+
+def schedule_maintenance(
+    job_id: str, *, next_retry_at: float, state: str = "pending", registry_path: Path | None = None,
+) -> None:
+    """Index a durable job-side intent on controllers only."""
+    if registry_access_disabled():
+        return
+    def operation() -> None:
+        with _registry_lock(registry_path):
+            with _connect(registry_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO job_maintenance SELECT ?, ?, ? "
+                    "WHERE EXISTS(SELECT 1 FROM jobs WHERE job_id=?) "
+                    "AND NOT EXISTS(SELECT 1 FROM deleted_jobs WHERE job_id=?)",
+                    (job_id, next_retry_at, state, job_id, job_id),
+                )
+    _retry_registry_operation(operation, description="schedule maintenance")
+
+
+def due_maintenance(*, registry_path: Path, now: float, limit: int = 10) -> list[str]:
+    """Return an indexed, bounded controller work page, excluding deleted jobs."""
+    if registry_access_disabled():
+        return []
+    def operation() -> list[str]:
+        with _registry_lock(registry_path):
+            with _connect(registry_path) as conn:
+                return [row[0] for row in conn.execute(
+                    "SELECT m.job_id FROM job_maintenance m JOIN jobs j ON m.job_id=j.job_id "
+                    "WHERE m.state='pending' AND m.next_retry_at<=? "
+                    "ORDER BY m.next_retry_at LIMIT ?", (now, limit),
+                )]
+    return _retry_registry_operation(operation, description="query maintenance")

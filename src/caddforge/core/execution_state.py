@@ -50,6 +50,12 @@ def read_state(job: Job) -> dict[str, Any]:
 
 
 def begin_attempt(job: Job) -> None:
+    """Pause maintenance before allowing a new scientific execution to mutate files."""
+    with submission_lock(Path(job.run_directory), lock_name=".maintenance.lock"):
+        _begin_attempt(job)
+
+
+def _begin_attempt(job: Job) -> None:
     """Archive earlier terminal evidence before preparing a new execution attempt.
 
     Callers must establish that an earlier execution is no longer active and
