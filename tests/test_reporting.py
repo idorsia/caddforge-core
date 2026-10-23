@@ -98,6 +98,26 @@ def test_stale_mismatched_and_terminal_snapshots_never_supply_eta(tmp_path):
     assert read_progress(job) is None
 
 
+def test_fresh_heartbeat_does_not_extend_an_old_measured_eta(tmp_path):
+    job, context = setup_job(tmp_path)
+    with JobReporting(job, context) as reporter:
+        reporter.stage("production", 100)
+        reporter._stage.started -= 10
+        reporter.advance(50, force=True)
+    path = context.results_dir / "progress.json"
+    data = json.loads(path.read_text())
+    assert data["eta_seconds"] > 0
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    data["last_progress_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=5)
+    ).isoformat()
+    path.write_text(json.dumps(data))
+    snapshot = read_progress(job)
+    assert not snapshot["stale"]
+    assert snapshot["eta_seconds"] is None
+    assert "No recent measured advancement" in snapshot["eta_unavailable_reason"]
+
+
 def test_nested_worker_logger_attribution_and_restoration(tmp_path):
     parent, context = setup_job(tmp_path, "parent")
     child, child_context = setup_job(tmp_path, "child")

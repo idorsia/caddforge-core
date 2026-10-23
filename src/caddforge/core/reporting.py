@@ -394,6 +394,19 @@ def read_progress(job: Job) -> dict[str, Any] | None:
                 float(record.get("sync_interval_seconds", 30)),
             )
             record["stale"] = age > threshold
+            advancement = record.get("last_progress_at")
+            if advancement and record.get("status") == "running":
+                measured_age = max(
+                    0,
+                    (
+                        datetime.now(timezone.utc) - datetime.fromisoformat(advancement)
+                    ).total_seconds(),
+                )
+                if measured_age > threshold:
+                    record["eta_seconds"] = None
+                    record["eta_unavailable_reason"] = (
+                        "No recent measured advancement; worker heartbeat remains separate"
+                    )
         else:
             record["legacy"] = True
             record["stale"] = False
