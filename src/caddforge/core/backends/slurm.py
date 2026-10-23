@@ -268,6 +268,53 @@ class SlurmBackend(Backend):
         state = self._query_sacct(handle.slurm_job_id) or self._query_squeue(handle.slurm_job_id)
         return self._map_slurm_state(state) if state else None
 
+    def observe_statuses(self, jobs: list[Job]) -> dict[str, JobStatus | None]:
+        """Read bounded scheduler batches without one subprocess per graph task."""
+        handles = {job.id: self.restore_handle(job) for job in jobs}
+        result = {job.id: None for job in jobs}
+        identifiers = list(dict.fromkeys(h.slurm_job_id for h in handles.values() if h is not None))
+        states = {}
+        for start in range(0, len(identifiers), 500):
+            batch = identifiers[start : start + 500]
+            try:
+                accounting = subprocess.run(
+                    [
+                        self.sacct_path,
+                        "--noheader",
+                        "--format=JobIDRaw,State",
+                        "--jobs",
+                        ",".join(batch),
+                        "--parsable2",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if accounting.returncode == 0:
+                    for line in accounting.stdout.splitlines():
+                        pieces = line.strip().split("|")
+                        if len(pieces) >= 2 and pieces[0] in batch:
+                            states[pieces[0]] = self._map_slurm_state(pieces[1])
+                missing = [identifier for identifier in batch if identifier not in states]
+                if missing:
+                    queued = subprocess.run(
+                        [self.squeue_path, "-h", "-j", ",".join(missing), "-o", "%i|%T"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if queued.returncode == 0:
+                        for line in queued.stdout.splitlines():
+                            pieces = line.strip().split("|")
+                            if len(pieces) == 2 and pieces[0] in missing:
+                                states[pieces[0]] = self._map_slurm_state(pieces[1])
+            except (OSError, subprocess.TimeoutExpired):
+                continue  # Missing observations remain uncertain.
+        for identifier, handle in handles.items():
+            if handle is not None:
+                result[identifier] = states.get(handle.slurm_job_id)
+        return result
+
     def submit_dependent(
         self,
         job: Job,

@@ -273,6 +273,7 @@ class LocalBackend(Backend):
             "job": job.to_metadata_dict(),
             "run_callable": run_callable,
             "registry_path": str(self.registry_path) if self.registry_path else None,
+            "registry_coordinator": bool(getattr(getattr(run_callable, "__self__", None), "registry_coordinator", False)),
         }
         with payload_path.open("wb") as handle:
             pickle.dump(payload, handle)

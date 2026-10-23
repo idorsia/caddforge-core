@@ -15,6 +15,13 @@ from .job_registry import record_job
 
 def cancel_workflow_job(job: Job, config: BaseConfig) -> None:
     """Cancel a durable job or execution graph without inventing result artifacts."""
+    if job.metadata.get("job_kind") == "pipeline":
+        from .filesystem import atomic_write_json
+        from .task_graph import cancel_task_graph
+        with submission_lock(Path(job.run_directory), lock_name=".pipeline.lock"):
+            atomic_write_json(Path(job.run_directory) / "pipeline-cancelled.json", {"job_id": job.id})
+            cancel_task_graph(job, config)
+        return
     if job.metadata.get("job_kind") == "execution_graph" or job.metadata.get("child_job_ids"):
         if job.run_directory is None:
             raise ValueError("Cannot cancel tasks without a recorded parent run directory")

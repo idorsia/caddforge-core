@@ -61,7 +61,9 @@ def run_payload(payload_path: Path) -> None:
     if isinstance(registry_path, str):
         registry_path = Path(registry_path)
     previous_registry_disabled = os.environ.get(REGISTRY_DISABLED_ENV)
-    os.environ[REGISTRY_DISABLED_ENV] = "1"
+    # Only explicitly declared local controllers create dynamic registered stages.
+    # Scientific workers, including all allocated Slurm workers, remain file-only.
+    os.environ[REGISTRY_DISABLED_ENV] = "0" if payload.get("registry_coordinator") and job.backend == "local" else "1"
     try:
         from caddforge.core.execution_state import (
             begin_attempt,

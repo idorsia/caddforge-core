@@ -1228,3 +1228,45 @@ when a submission-only parent is already terminal. Set `--registry-path` when us
 custom GUI registry. Log following reconciles execution evidence without invoking
 legacy scientific aggregation. Preserve reporting evidence under failed attempts and
 retain allocated scratch when publication cannot be confirmed.
+
+
+### Reviewed checkpoint resume capability
+
+Tools can opt into `ToolResumeSpec` (`caddforge.core.job_resume`) with scientific
+inspection/configuration callbacks. `plan_job_resume` verifies workspace ownership,
+current attempts and stopped backend handles; `resume_recorded_job` binds an
+idempotency key to that reviewed fingerprint, preserves job identity and attempts,
+and retains original compute settings. Execution-graph tools declare
+`execution_graph=True` and use `submit_task_graph`, whose lock checks the review
+before changing attempts. Flat tools share the same infrastructure. Workers own
+scientific integrity/compatibility checks; uncertain observations/acknowledgements
+must never cause automatic duplicate submission. Slurm observations are batched.
+The GUI exposes the capability through its common Resume workflow review; existing
+fresh-job restart APIs remain separate and unchanged.
+
+## Durable registered tool chains
+
+The coordinated unreleased source adds `caddforge pipeline run plan.yaml --detach`
+and `caddforge.pipeline.submit_pipeline(spec, registry_path=..., runs_root=...)`.
+They return a registered `pipeline/run` parent immediately. A small local coordinator
+uses the existing pipeline configuration/artifact binder and submits each tool with
+its selected backend. All stages are registered, owned children, including tools
+that create their own graphs. Use normal status, logs, cancellation and reviewed
+resume helpers on the parent. Exports include verified descendants under one parent.
+
+This initial durable mode accepts unscattered tool stages only. Use the existing
+blocking `PipelineExecutor` / `run_pipeline` for built-in and scatter/reduce stages;
+their behavior is unchanged. Compute belongs in per-stage configs or pipeline
+defaults, not the coordinator. `PipelineRunConfig` exposes polling/monitoring timeout
+and backend options for controllers; a monitoring timeout leaves scientific jobs
+registered for reattachment. It does not cancel or retry scientific work implicitly.
+
+The stage journal preserves submission acknowledgement and artifact/input checksums.
+Explicit recovery can reattach to known live stages, reuse verified completed stages,
+retry stopped nonresumable stages, or invoke a native checkpoint resume policy.
+Uncertain acknowledgement blocks resubmission. Recovery inspection reads file metadata;
+worker verification checks contents. Native graph roots must preserve an enclosing
+`parent_job_id`. Custom file-valued scientific dependencies beyond declared input
+ports can supply the optional plugin `input_fingerprint(config)` callback returning
+absolute-path SHA256 mappings. The explicitly marked local coordinator may access the
+registry to register children; scientific/allocated workers remain registry-disabled.

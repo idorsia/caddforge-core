@@ -153,6 +153,15 @@ def rebase_restart_bound_paths(
     """Copy config-referenced files from the old run into the restarted run."""
     copied_paths: dict[Path, Path] = {}
     changed = False
+    from caddforge.pipeline.workflow import PipelineRunConfig
+    if isinstance(cfg, PipelineRunConfig):
+        for stage in cfg.pipeline.stages:
+            tool = get_tool(*stage.tool.split("/", 1))
+            typed = tool.config_cls.model_validate(stage.config)
+            typed.registry_path, typed.run_directory = cfg.registry_path, None
+            changed |= rebase_restart_bound_paths(typed, old_run_dir=old_run_dir, new_run_dir=new_run_dir)
+            stage.config = typed.model_dump(mode="json")
+        cfg.resume, cfg.reviewed_stage_fingerprints = False, {}
     for field_name in cfg.__class__.model_fields:
         current = getattr(cfg, field_name)
         updated, field_changed = _rebase_restart_value(
@@ -165,6 +174,18 @@ def rebase_restart_bound_paths(
             setattr(cfg, field_name, updated)
             changed = True
     return changed
+
+
+def load_recorded_config(job: Job, config_cls: type[BaseConfig]) -> BaseConfig:
+    """Load the original validated config without replacing compute preferences."""
+    root = Path(job.run_directory)
+    path = next(
+        (root / name for name in ("config.json", "config.yaml", "config.yml") if (root / name).is_file()),
+        None,
+    )
+    if path is None:
+        raise FileNotFoundError("The recorded configuration is unavailable")
+    return config_cls.from_json(path) if path.suffix == ".json" else config_cls.from_yaml(path)
 
 
 def restart_recorded_job(
@@ -187,15 +208,7 @@ def restart_recorded_job(
     if job.run_directory is None:
         raise ValueError("The original run directory is not recorded")
     old_root = Path(job.run_directory).resolve()
-    candidates = [old_root / name for name in ("config.json", "config.yaml", "config.yml")]
-    path = next((path for path in candidates if path.is_file()), None)
-    if path is None:
-        raise FileNotFoundError("The recorded configuration is unavailable")
-    cfg = (
-        tool.config_cls.from_json(path)
-        if path.suffix == ".json"
-        else tool.config_cls.from_yaml(path)
-    )
+    cfg = load_recorded_config(job, tool.config_cls)
     cfg.registry_path = registry_path.resolve()
     cfg.backend = job.backend
     cfg.run_directory = None

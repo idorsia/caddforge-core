@@ -1129,6 +1129,7 @@ def list_jobs_cli(
 @pipeline_app.command(name="run")
 def pipeline_run(
     config: Path = typer.Option(..., "--config", "-c", help="Pipeline YAML/JSON spec path."),
+    detach: bool = typer.Option(False, "--detach", help="Submit an unscattered tool chain to a durable local coordinator."),
     slurm_partition: Optional[str] = typer.Option(None, help="Slurm partition for sbatch."),
     slurm_time: Optional[str] = typer.Option(None, help="Slurm time limit, e.g. 01:00:00."),
     slurm_account: Optional[str] = typer.Option(None, help="Slurm account for billing."),
@@ -1170,6 +1171,42 @@ def pipeline_run(
         raise typer.BadParameter(f"Pipeline config not found: {config}")
     try:
         from caddforge.pipeline import run_pipeline
+
+        if detach:
+            from caddforge.pipeline import PipelineRunConfig, PipelineWorkflow, load_pipeline_spec
+
+            spec = load_pipeline_spec(config)
+            cfg = PipelineRunConfig(
+                pipeline=spec,
+                registry_path=spec.defaults.registry_path,
+                job_name=spec.defaults.job_name,
+                export_results=spec.defaults.export_results,
+                poll_interval_seconds=poll_interval_seconds,
+                wait_timeout_seconds=wait_timeout_seconds,
+                backend_options=BackendOptions(
+                    slurm_partition=slurm_partition,
+                    slurm_time=slurm_time,
+                    slurm_account=slurm_account,
+                    slurm_nodes=slurm_nodes,
+                    slurm_ntasks=slurm_ntasks,
+                    slurm_cpus_per_task=slurm_cpus_per_task,
+                    slurm_setup=slurm_setup or [],
+                    slurm_env_pack=slurm_env_pack,
+                    slurm_wheelhouse=slurm_wheelhouse,
+                    slurm_requirements=slurm_requirements,
+                    extra_sbatch_options=sbatch_option or [],
+                ),
+            )
+            job = PipelineWorkflow(cfg).submit(
+                local_async=True,
+                runs_root=spec.defaults.run_directory or Path("runs"),
+                submission_cwd=config.resolve().parent,
+            )
+            typer.echo(f"Pipeline submitted: {job.id}")
+            typer.echo(
+                f"Monitor with caddforge status {job.id} and caddforge logs {job.id} --follow"
+            )
+            return
 
         result = run_pipeline(
             config,

@@ -405,3 +405,28 @@ def test_detached_graph_cancellation_stops_its_process_group(tmp_path, monkeypat
             os.waitpid(pid, 0)
         except ChildProcessError:
             pass
+
+
+def test_nested_local_graph_cancellation_stops_coordinator_before_inline_child(tmp_path, monkeypatch):
+    from caddforge.core.job_registry import record_job, get_job
+    from caddforge.core.task_graph import cancel_task_graph
+
+    registry = tmp_path / 'registry.sqlite'
+    root = Job('outer', 'run', backend='local', status=JobStatus.RUNNING, run_directory=tmp_path / 'outer')
+    graph = Job('z-graph', 'dummy', backend='local', status=JobStatus.RUNNING, run_directory=root.run_directory / 'graph', metadata={'parent_job_id': root.id})
+    inline = Job('a-inline', 'dummy', backend='local', status=JobStatus.RUNNING, run_directory=graph.run_directory / 'task', metadata={'parent_job_id': graph.id, 'local_coordinator_job_id': graph.id})
+    root.metadata.update(child_job_ids=[graph.id], child_run_directories={graph.id: str(graph.run_directory)})
+    graph.metadata.update(child_job_ids=[inline.id], child_run_directories={inline.id: str(inline.run_directory)})
+    for job in (root, graph, inline):
+        job.save_metadata(job.run_directory / 'metadata.json')
+        record_job(job, registry)
+    cancelled = []
+    class Backend:
+        def restore_handle(self, job):
+            return None if job.id == inline.id else job.id
+        def cancel_job(self, job):
+            cancelled.append(job.id)
+    monkeypatch.setattr('caddforge.core.task_graph.build_backend', lambda *a, **k: Backend())
+    cancel_task_graph(root, BaseConfig(registry_path=registry))
+    assert cancelled == [root.id, graph.id]
+    assert get_job(inline.id, registry_path=registry).status == JobStatus.CANCELLED

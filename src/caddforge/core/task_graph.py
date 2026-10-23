@@ -169,6 +169,8 @@ def submit_task_graph(
         raise ValueError("Terminal finalizer must depend on every child task")
     with submission_lock(Path(parent.run_directory)):
         _reload(parent)
+        from .job_resume import check_resume_guard
+        check_resume_guard()
         previous = read_task_result(parent)
         if previous is not None and previous.status == JobStatus.COMPLETED:
             return parent
@@ -211,7 +213,8 @@ def submit_task_graph(
                 active.add(task.job.id)
                 continue
             begin_attempt(task.job)
-            task.job.metadata.update(parent_job_id=parent.id if task.job.id != parent.id else None)
+            if task.job.id != parent.id:
+                task.job.metadata["parent_job_id"] = parent.id
             if parent.backend == "local" and task.job.id != parent.id:
                 # These tasks execute synchronously inside the coordinator's process group.
                 task.job.metadata["local_coordinator_job_id"] = parent.id
@@ -311,13 +314,24 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
             child = get_job(identifier, registry_path=config.registry_path)
             if child is not None and child.run_directory is not None:
                 paths.append(str(child.run_directory))
-        for path in dict.fromkeys(paths):
+        from .job_registry import get_job_tree
+
+        paths.extend(
+            str(child.run_directory)
+            for child in get_job_tree(parent.id, registry_path=config.registry_path)
+            if child.id != parent.id
+        )
+        cancelled_coordinators: set[str] = set()
+        # Stop enclosing handles before evaluating their synchronous inner tasks.
+        for path in sorted(dict.fromkeys(paths), key=lambda value: len(Path(value).parts)):
             metadata = Path(path) / "metadata.json"
             if not metadata.exists():
                 continue
             job = Job.from_metadata_dict(json.loads(metadata.read_text()))
             restore_handle(job)
             if job.status in TERMINAL:
+                if job.status == JobStatus.CANCELLED:
+                    cancelled_coordinators.add(job.id)
                 continue
             result = read_task_result(job)
             if result is not None and result.status in TERMINAL:
@@ -327,12 +341,17 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
                 backend.cancel_job(job)
             elif (
                 job.backend == "local"
-                and job.metadata.get("local_coordinator_job_id") == parent.id
-                and parent.status == JobStatus.CANCELLED
+                and job.metadata.get("local_coordinator_job_id") in cancelled_coordinators
+                and job.metadata.get("parent_job_id")
+                == job.metadata.get("local_coordinator_job_id")
             ):
                 # The verified coordinator handle owns this synchronous child.
                 pass
-            elif job.status == JobStatus.RUNNING or read_state(job).get("phase") in {"running", "submitting", "uncertain"}:
+            elif job.status == JobStatus.RUNNING or read_state(job).get("phase") in {
+                "running",
+                "submitting",
+                "uncertain",
+            }:
                 raise RuntimeError(f"Cannot verify a cancellable process handle for {job.id}")
             committed = read_task_result(job)
             if committed is not None and committed.status in TERMINAL:
@@ -342,6 +361,7 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
             job.status, job.finished_at = JobStatus.CANCELLED, datetime.now(timezone.utc)
             job.save_metadata(metadata)
             record_job(job, registry_path=config.registry_path)
+            cancelled_coordinators.add(job.id)
             if job.id == parent.id:
                 parent.status, parent.finished_at = job.status, job.finished_at
 

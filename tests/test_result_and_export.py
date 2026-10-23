@@ -45,6 +45,23 @@ def family(tmp_path):
     return parent, destination
 
 
+def test_nested_workflows_export_and_discover_declared_replica_logs(tmp_path):
+    from caddforge.core.job_logs import iter_job_log_sources
+    parent, destination = family(tmp_path)
+    owner_root = Path(parent.metadata['child_run_directories']['pilot'])
+    owner = Job.from_metadata_dict(json.loads((owner_root/'metadata.json').read_text()))
+    nested = owner_root/'replica';(nested/'results').mkdir(parents=True)
+    (nested/'results/frame.xtc').write_text('synthetic nested trajectory')
+    (nested/'worker.log').write_text('nested replica activity')
+    child = Job('nested-replica','dummy',status=JobStatus.COMPLETED,run_directory=nested,metadata={'parent_job_id':owner.id})
+    child.save_metadata(nested/'metadata.json')
+    owner.metadata['child_run_directories']={child.id:str(nested)}
+    owner.save_metadata(owner_root/'metadata.json')
+    target=export_results(parent)
+    assert (target/'pilot/replica/frame.xtc').read_text()=='synthetic nested trajectory'
+    assert any(source.path==nested/'worker.log' for source in iter_job_log_sources(parent))
+
+
 def test_family_export_has_one_directory_and_removes_only_owned_obsolete_files(
     tmp_path, monkeypatch
 ):

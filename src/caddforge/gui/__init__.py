@@ -10,6 +10,8 @@ from .extensions import (
 from .tools import (
     GuiEditorSpec,
     GuiFieldGroup,
+    GuiInputChoiceSpec,
+    GuiPreparationSpec,
     GuiResultActionSpec,
     GuiResultColumn,
     GuiResultView,
@@ -21,6 +23,8 @@ __all__ = [
     "GuiExtension",
     "GuiExtensionSpec",
     "GuiFieldGroup",
+    "GuiInputChoiceSpec",
+    "GuiPreparationSpec",
     "GuiNavItem",
     "GuiRemoteModule",
     "GuiResultActionSpec",

@@ -22,8 +22,28 @@ from .job import Job
 from .result import Result
 from .runtime_context import RuntimeContext, invoke_workflow_callable
 
-
 _SELECTOR_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\[\])?$")
+
+
+def iter_input_paths(config: BaseModel, input_ports: Iterable[InputPort]) -> Iterable[Path]:
+    """Enumerate existing declared files for retention/provenance, including selectors."""
+    seen: set[Path] = set()
+
+    def files(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                yield from files(item)
+        elif isinstance(value, (str, Path)):
+            path = Path(value).expanduser()
+            if path.is_file():
+                yield path.resolve()
+
+    for port in input_ports:
+        for address in _selector_addresses(config, port.runtime_selector or port.config_field):
+            for path in files(_get_at_address(config, address)):
+                if path not in seen:
+                    seen.add(path)
+                    yield path
 
 
 @dataclass(frozen=True)

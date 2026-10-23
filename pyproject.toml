@@ -32,6 +32,9 @@ test = [
 [project.scripts]
 caddforge = "caddforge.cli.main:app"
 
+[project.entry-points."caddforge.tools"]
+pipeline-run = "caddforge.pipeline.workflow:PipelineTool"
+
 [tool.hatch.metadata]
 allow-direct-references = true
 

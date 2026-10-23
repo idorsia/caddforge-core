@@ -92,6 +92,7 @@ class PipelineExecutor:
         poll_interval_seconds: int = 10,
         wait_timeout_seconds: int | None = None,
         backend_options: BackendOptions | None = None,
+        pipeline_job: Job | None = None,
     ) -> None:
         self.spec = spec
         self.spec_path = spec_path
@@ -100,7 +101,7 @@ class PipelineExecutor:
         self.poll_interval_seconds = max(1, poll_interval_seconds)
         self.wait_timeout_seconds = wait_timeout_seconds
         self.backend_options = backend_options or BackendOptions()
-        self.pipeline_job = self._prepare_pipeline_job()
+        self.pipeline_job = pipeline_job or self._prepare_pipeline_job()
         self.artifacts: dict[str, ArtifactRef] = {}
         self.stage_jobs: dict[str, list[Job]] = {}
 

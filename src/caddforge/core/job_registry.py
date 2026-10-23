@@ -696,11 +696,14 @@ def query_jobs(
         clauses.append(status_clause)
     if tool:
         parts = tool.split("/", 1)
-        clauses.append("tool_name = ?")
+        tool_clause = "tool_name = ?"
         params.append(parts[-1])
         if len(parts) == 2:
-            clauses.append("json_extract(metadata_json, '$.section') = ?")
+            tool_clause += " AND json_extract(metadata_json, '$.section') = ?"
             params.append(parts[0])
+            tool_clause = f"({tool_clause}) OR json_extract(metadata_json, '$.source_tool_id') = ?"
+            params.append(tool)
+        clauses.append(f"({tool_clause})")
     if backend:
         clauses.append("backend = ?")
         params.append(backend)
@@ -709,6 +712,7 @@ def query_jobs(
             "job_id", "tool_name", "backend",
             "COALESCE(json_extract(metadata_json, '$.job_name'), '')",
             "COALESCE(json_extract(metadata_json, '$.section'), '')",
+            "COALESCE(json_extract(metadata_json, '$.source_tool_id'), '')",
         )
         clauses.append("(" + " OR ".join(f"instr(lower({column}), lower(?)) > 0" for column in columns) + ")")
         params.extend([search.strip()] * len(columns))

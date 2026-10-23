@@ -61,12 +61,21 @@ def iter_job_log_sources(job: Job) -> Iterator[JobLogSource]:
     terminal_statuses = {"COMPLETED", "FAILED", "CANCELLED"}
     interval = int(time.time() // 5)
     roots = [(Path(job.run_directory), job.metadata, "", job.status.value in terminal_statuses)]
-    for identifier, directory in job.metadata.get("child_run_directories", {}).items():
-        root = Path(directory)
-        payload, _ = _log_declarations(root, interval)
-        metadata = payload.get("metadata", {})
-        terminal = payload.get("status") in terminal_statuses
-        roots.append((root, metadata, f"{root.name}/{identifier[:8]}", terminal))
+    visited = {Path(job.run_directory).resolve()}
+    cursor = 0
+    while cursor < len(roots):
+        owner_root, owner_metadata, owner_prefix, _ = roots[cursor]
+        cursor += 1
+        for identifier, directory in owner_metadata.get("child_run_directories", {}).items():
+            root = Path(directory).resolve()
+            if root in visited:
+                continue
+            visited.add(root)
+            payload, _ = _log_declarations(root, interval)
+            metadata = payload.get("metadata", {})
+            terminal = payload.get("status") in terminal_statuses
+            prefix = f"{owner_prefix + '/' if owner_prefix else ''}{root.name}/{identifier[:8]}"
+            roots.append((root, metadata, prefix, terminal))
     seen = set()
     for root, metadata, prefix, terminal in roots:
         root = root.resolve()

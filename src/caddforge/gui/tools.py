@@ -24,6 +24,22 @@ class GuiFieldGroup:
 
 
 @dataclass(frozen=True)
+class GuiInputChoiceSpec:
+    """Mutually exclusive input alternatives; inactive values live only in drafts."""
+
+    id: str
+    title: str
+    alternatives: tuple[GuiFieldGroup, ...]
+
+    def __post_init__(self) -> None:
+        if not self.id or len(self.alternatives) < 2 or any(not a.fields for a in self.alternatives):
+            raise ValueError("Input choices require an ID and at least two alternatives")
+        fields = [name for group in self.alternatives for name in group.fields]
+        if len(fields) != len(set(fields)):
+            raise ValueError("Input alternatives must use distinct fields")
+
+
+@dataclass(frozen=True)
 class GuiEditorSpec:
     """A specialized setup step mounted inside the host-owned job builder.
 
@@ -66,7 +82,7 @@ class GuiResultColumn:
 class GuiResultView:
     """Declare a result capability using canonical Result.paths keys."""
 
-    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory"]
+    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory", "structure"]
     title: str = "Results"
     path_key: str | None = None
     columns: tuple[GuiResultColumn, ...] = ()
@@ -80,6 +96,7 @@ class GuiResultActionSpec:
     title: str
     target_tool_id: str
     config_builder: Callable[..., dict[str, Any]] = field(repr=False)
+    source_statuses: tuple[str, ...] = ("COMPLETED",)
 
     def __post_init__(self) -> None:
         if not self.id or not self.id.replace("-", "").replace("_", "").isalnum():
@@ -87,6 +104,35 @@ class GuiResultActionSpec:
         parts = self.target_tool_id.split("/")
         if len(parts) != 2 or not all(parts) or ".." in self.target_tool_id:
             raise ValueError("Result action target must be a section/tool identifier")
+
+
+@dataclass(frozen=True)
+class GuiPreparationSpec:
+    """Declare an optional upstream tool and exact output-to-input port bindings."""
+
+    id: str
+    title: str
+    tool_id: str
+    target_input: str
+    output_bindings: dict[str, str]
+    provider_input: str = "structure"
+    compatibility: Callable[[dict[str, Any]], list[str]] | None = field(default=None, repr=False)
+    defaults: Callable[[dict[str, Any]], dict[str, Any]] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        parts = self.tool_id.split("/")
+        if (
+            not self.id
+            or not self.id.replace("-", "").replace("_", "").isalnum()
+            or len(parts) != 2
+            or not all(parts)
+            or ".." in self.tool_id
+        ):
+            raise ValueError("Preparation requires a simple ID and a section/tool provider")
+        if not self.output_bindings:
+            raise ValueError("Preparation requires declared output bindings")
+        if len(set(self.output_bindings.values())) != len(self.output_bindings):
+            raise ValueError("Preparation outputs must bind distinct consumer ports")
 
 
 @dataclass(frozen=True)
@@ -112,6 +158,12 @@ class GuiToolSpec:
     backends: tuple[str, ...] = ("local", "slurm")
     contract_version: int = 2
     result_actions: tuple[GuiResultActionSpec, ...] = ()
+    input_choices: tuple[GuiInputChoiceSpec, ...] = ()
+    review_adapter: Callable[..., dict[str, Any]] | None = field(default=None, repr=False)
+    terminal_diagnostics: bool = False
+    fixed_fields: dict[str, Any] = field(default_factory=dict)
+    preparations: tuple[GuiPreparationSpec, ...] = ()
+    catalog_visible: bool = True
 
     def __post_init__(self) -> None:
         """Reject ambiguous identifiers and incompatible metadata early."""
@@ -126,3 +178,6 @@ class GuiToolSpec:
         identifiers = [editor.id for editor in self.editors]
         if len(set(identifiers)) != len(identifiers):
             raise ValueError("GUI editor IDs must be unique within a tool")
+        preparation_ids = [spec.id for spec in self.preparations]
+        if len(preparation_ids) != len(set(preparation_ids)):
+            raise ValueError("GUI preparation IDs must be unique within a tool")

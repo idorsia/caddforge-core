@@ -1,0 +1,309 @@
+"""Real detached synthetic tool chains; never scientific/user data."""
+
+import importlib
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from caddforge.core import JobStatus
+from caddforge.core.execution import load_result_for_job
+from caddforge.core.job_registry import get_job
+from caddforge.core.job_resume import plan_job_resume, resume_recorded_job
+from caddforge.pipeline import PipelineRunConfig, PipelineSpec, PipelineWorkflow
+
+TOY = """
+from pathlib import Path
+from uuid import uuid4
+from caddforge.config import BaseConfig
+from caddforge.core import Job, JobStatus, Result, InputPort, OutputPort, ArtifactKind
+from caddforge.core.filesystem import copy_verified
+class Config(BaseConfig):
+    source: Path
+    fail_marker: Path|None = None
+    wait_marker: Path|None = None
+class Workflow:
+    def __init__(self, config): self.config=config
+    def prepare_job(self):
+        root=self.config.run_directory;root.mkdir(parents=True,exist_ok=True)
+        return Job(uuid4().hex,'copy',run_directory=root,metadata={'section':'synthetic'})
+    def run(self,job,context=None):
+        if self.config.wait_marker:
+            import time
+            while not self.config.wait_marker.exists(): time.sleep(.02)
+        if self.config.fail_marker and not self.config.fail_marker.exists():
+            self.config.fail_marker.write_text('failed once')
+            raise RuntimeError('synthetic interruption')
+        out=Path(job.run_directory)/'results/copy.txt';out.parent.mkdir(exist_ok=True)
+        copy_verified(self.config.source,out)
+        return Result(job.id,job.tool_name,JobStatus.COMPLETED,paths={'copy':out})
+class Tool:
+    section='synthetic';name='copy';config_cls=Config;workflow_cls=Workflow
+    input_ports=(InputPort('source',ArtifactKind.FILE,'source'),)
+    output_ports=(OutputPort('copy',ArtifactKind.FILE,'copy'),)
+"""
+
+
+def fixture(tmp_path, monkeypatch, *, fail=False):
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "synthetic_chain.py").write_text(TOY)
+    monkeypatch.syspath_prepend(str(modules))
+    monkeypatch.setenv("PYTHONPATH", str(modules) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    monkeypatch.setenv("CADD_FORGE_DEV_PLUGINS", "synthetic_chain:Tool")
+    importlib.invalidate_caches()
+    source = tmp_path / "input.txt"
+    source.write_text("synthetic immutable input")
+    second = {"fail_marker": str(tmp_path / "failed-once")} if fail else {}
+    spec = PipelineSpec.model_validate(
+        {
+            "stages": [
+                {"id": "prepare", "tool": "synthetic/copy", "config": {"source": str(source)}},
+                {
+                    "id": "calculate",
+                    "tool": "synthetic/copy",
+                    "config": second,
+                    "inputs": {"source": "prepare.copy"},
+                },
+            ]
+        }
+    )
+    cfg = PipelineRunConfig(
+        pipeline=spec,
+        run_directory=tmp_path / "runs/chain",
+        registry_path=tmp_path / "registry.sqlite",
+        poll_interval_seconds=0.05,
+    )
+    return cfg, PipelineWorkflow(cfg)
+
+
+def wait_stopped(plan):
+    for _ in range(100):
+        review = plan()
+        if review.eligible:
+            return review
+        time.sleep(0.05)
+    return review
+
+
+def test_real_chain_uses_verified_artifacts_and_registered_child_ownership(tmp_path, monkeypatch):
+    cfg, workflow = fixture(tmp_path, monkeypatch)
+    job = workflow.submit(local_async=False)
+    result = load_result_for_job(job)
+    assert result.status == JobStatus.COMPLETED, result.to_dict()
+    ledger = json.loads((Path(job.run_directory) / "pipeline-stages.json").read_text())
+    for stage in ("prepare", "calculate"):
+        child = get_job(ledger[stage]["job_id"], registry_path=cfg.registry_path)
+        assert child.metadata["parent_job_id"] == job.id
+        assert load_result_for_job(child).paths["copy"].read_text() == "synthetic immutable input"
+    assert len(ledger["prepare"]["bound_sha256"]) == 1
+
+
+def test_reviewed_recovery_reuses_preparation_and_retries_stopped_failed_stage(
+    tmp_path, monkeypatch
+):
+    cfg, workflow = fixture(tmp_path, monkeypatch, fail=True)
+    job = workflow.submit(local_async=False)
+    assert load_result_for_job(job).status == JobStatus.FAILED
+    before = json.loads((Path(job.run_directory) / "pipeline-stages.json").read_text())
+    review = wait_stopped(
+        lambda: plan_job_resume(job, registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+    )
+    assert review.eligible, review.blockers
+    resumed = resume_recorded_job(
+        job,
+        registry_path=cfg.registry_path,
+        runs_root=tmp_path / "runs",
+        idempotency_key="recover-synthetic-chain-12345",
+        expected_fingerprint=review.fingerprint,
+        local_async=False,
+    )
+    assert load_result_for_job(resumed).status == JobStatus.COMPLETED
+    after = json.loads((Path(job.run_directory) / "pipeline-stages.json").read_text())
+    assert before["prepare"]["job_id"] == after["prepare"]["job_id"]
+    assert before["calculate"]["job_id"] != after["calculate"]["job_id"]
+
+
+def test_changed_preparation_is_rejected_on_recovery(tmp_path, monkeypatch):
+    cfg, workflow = fixture(tmp_path, monkeypatch, fail=True)
+    job = workflow.submit(local_async=False)
+    ledger = json.loads((Path(job.run_directory) / "pipeline-stages.json").read_text())
+    Path(next(iter(ledger["prepare"]["bound_sha256"]))).write_text("changed")
+    review = plan_job_resume(job, registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+    assert not review.eligible
+    assert any("preparation output changed" in reason for reason in review.blockers)
+
+
+def wait_for_stage(job, registry, *, terminal=False):
+    from caddforge.core.status_refresh import refresh_job_status
+
+    for _ in range(500):
+        latest = get_job(job.id, registry_path=registry)
+        if terminal:
+            latest = refresh_job_status(latest, registry_path=registry)
+            if latest.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}:
+                return latest
+        elif latest.metadata.get("child_job_ids"):
+            child = get_job(latest.metadata["child_job_ids"][0], registry_path=registry)
+            if child.status == JobStatus.RUNNING:
+                return latest
+        time.sleep(0.02)
+    raise AssertionError("Synthetic stage did not reach the expected state")
+
+
+def test_cancel_stops_the_chain_before_calculation_submission(tmp_path, monkeypatch):
+    from caddforge.config import BaseConfig
+    from caddforge.core.job_control import cancel_workflow_job
+
+    cfg, workflow = fixture(tmp_path, monkeypatch)
+    cfg.pipeline.stages[0].config["wait_marker"] = str(tmp_path / "release")
+    job = workflow.submit(local_async=True)
+    try:
+        latest = wait_for_stage(job, cfg.registry_path)
+        cancel_workflow_job(latest, BaseConfig(registry_path=cfg.registry_path))
+        assert get_job(job.id, registry_path=cfg.registry_path).status == JobStatus.CANCELLED
+        assert not (job.run_directory / "stages/calculate").exists()
+    finally:
+        (tmp_path / "release").touch()
+
+
+def test_coordinator_recovery_monitors_live_stage_without_duplicate_submission(
+    tmp_path, monkeypatch
+):
+    import signal
+
+    from caddforge.core.status_refresh import refresh_job_status
+
+    cfg, workflow = fixture(tmp_path, monkeypatch)
+    cfg.pipeline.stages[0].config["wait_marker"] = str(tmp_path / "release")
+    job = workflow.submit(local_async=True)
+    latest = wait_for_stage(job, cfg.registry_path)
+    original_child = latest.metadata["child_job_ids"][0]
+    try:
+        os.killpg(latest.metadata["local_pid"], signal.SIGTERM)
+        for _ in range(100):
+            latest = refresh_job_status(
+                get_job(job.id, registry_path=cfg.registry_path), registry_path=cfg.registry_path
+            )
+            if latest.status == JobStatus.FAILED:
+                break
+            time.sleep(0.02)
+        review = wait_stopped(
+            lambda: plan_job_resume(
+                latest, registry_path=cfg.registry_path, runs_root=tmp_path / "runs"
+            )
+        )
+        assert review.eligible, review.blockers
+        assert any(t.action == "monitor existing stage" for t in review.tasks)
+        resumed = resume_recorded_job(
+            latest,
+            registry_path=cfg.registry_path,
+            runs_root=tmp_path / "runs",
+            idempotency_key="coordinator-recovery-123456",
+            expected_fingerprint=review.fingerprint,
+        )
+        (tmp_path / "release").touch()
+        finished = wait_for_stage(resumed, cfg.registry_path, terminal=True)
+        assert finished.status == JobStatus.COMPLETED, load_result_for_job(finished).to_dict()
+        ledger = json.loads((job.run_directory / "pipeline-stages.json").read_text())
+        assert ledger["prepare"]["job_id"] == original_child
+    finally:
+        (tmp_path / "release").touch()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_slurm_stage_compute_is_preserved_and_failure_blocks_downstream(
+    tmp_path, monkeypatch, failed
+):
+    import caddforge.pipeline.workflow as pipeline
+    from caddforge.core import Result
+    from caddforge.core.job_registry import record_job
+    from caddforge.core.lifecycle import persist_result
+
+    cfg, workflow = fixture(tmp_path, monkeypatch)
+    cfg.pipeline.stages[0].config.update(
+        backend="slurm", slurm_cpus_per_task=1, sbatch_options=["--mem=2G"]
+    )
+    cfg.pipeline.stages[1].config.update(
+        backend="slurm", slurm_cpus_per_task=8, sbatch_options=["--gres=gpu:1"]
+    )
+    calls = []
+    original_submit = pipeline.submit_workflow
+
+    def fake_submit(science, config, **kwargs):
+        if isinstance(science, PipelineWorkflow):
+            return original_submit(science, config, **kwargs)
+        calls.append((config.slurm_cpus_per_task, config.sbatch_options))
+        child = science.prepare_job()
+        child.backend = "slurm"
+        kwargs["prepared_job_callback"](child)
+        record_job(child, cfg.registry_path)
+        result = (
+            Result(child.id, child.tool_name, JobStatus.FAILED) if failed else science.run(child)
+        )
+        persist_result(child, result, registry_path=cfg.registry_path)
+        return child
+
+    monkeypatch.setattr(pipeline, "submit_workflow", fake_submit)
+    job = workflow.submit(local_async=False)
+    assert calls == ([(1, ["--mem=2G"])] if failed else [(1, ["--mem=2G"]), (8, ["--gres=gpu:1"])])
+    assert load_result_for_job(job).status == (JobStatus.FAILED if failed else JobStatus.COMPLETED)
+
+
+def test_recovery_inspection_reads_metadata_without_hashing_scientific_inputs(
+    tmp_path, monkeypatch
+):
+    import caddforge.pipeline.workflow as pipeline
+
+    cfg, workflow = fixture(tmp_path, monkeypatch, fail=True)
+    job = workflow.submit(local_async=False)
+    monkeypatch.setattr(
+        pipeline,
+        "file_sha256",
+        lambda *a: (_ for _ in ()).throw(AssertionError("request must not hash data")),
+    )
+    tasks = pipeline.inspect_pipeline(job, cfg)
+    assert any(t.action == "reuse verified stage" for t in tasks)
+
+
+def test_prepared_workflow_is_discoverable_under_the_calculation_tool(tmp_path):
+    from caddforge.core import Job
+    from caddforge.core.job_registry import query_jobs, record_job
+
+    registry = tmp_path / "registry.sqlite"
+    parent = Job(
+        "parent", "run", metadata={"section": "pipeline", "source_tool_id": "example/science"}
+    )
+    record_job(parent, registry)
+    assert query_jobs(registry_path=registry, tool="example/science")[1] == 1
+    assert query_jobs(registry_path=registry, tool="pipeline/run")[1] == 1
+    assert query_jobs(registry_path=registry, search="example/science")[1] == 1
+    assert query_jobs(registry_path=registry, tool="other/science")[1] == 0
+
+
+def test_unacknowledged_stage_cannot_be_mistaken_for_monitorable_work(tmp_path, monkeypatch):
+    from caddforge.core import Job
+    from caddforge.core.job_registry import record_job
+    from caddforge.pipeline.workflow import inspect_pipeline
+
+    cfg, workflow = fixture(tmp_path, monkeypatch)
+    parent = workflow.prepare_job()
+    child = Job(
+        "unacknowledged",
+        "copy",
+        backend="local",
+        run_directory=parent.run_directory / "stages/prepare/unknown",
+        metadata={"section": "synthetic", "parent_job_id": parent.id},
+    )
+    child.save_metadata(child.run_directory / "metadata.json")
+    record_job(child, cfg.registry_path)
+    (parent.run_directory / "pipeline-stages.json").write_text(
+        json.dumps({"prepare": {"job_id": child.id, "phase": "submitting"}})
+    )
+    tasks = inspect_pipeline(parent, cfg)
+    assert any(
+        "no acknowledged backend handle" in blocker for task in tasks for blocker in task.blockers
+    )
+    assert not any(task.action == "monitor existing stage" for task in tasks)

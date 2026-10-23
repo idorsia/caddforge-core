@@ -147,31 +147,40 @@ def _components(job: Job, root: Path) -> list[tuple[str, Path, dict[str, Any]]]:
     if not job.metadata.get("results_export_include_children"):
         return entries
     names: set[str] = set()
-    for identifier, raw_directory in job.metadata.get("child_run_directories", {}).items():
-        directory = Path(raw_directory).resolve()
-        if directory == root or not directory.is_relative_to(root):
-            raise ValueError("Declared export child must belong to its parent directory")
-        name = directory.relative_to(root).as_posix()
-        if name in names or (root / "results" / name).exists():
-            raise ValueError("Child export destination conflicts with other results")
-        names.add(name)
-        payload = _json(directory / "metadata.json")
-        if payload and (
-            payload.get("job_id") != identifier
-            or payload.get("metadata", {}).get("parent_job_id") != job.id
-        ):
-            raise ValueError("Cannot verify export child ownership")
-        status = _terminal_status(directory, payload)
-        available = status in {s.value for s in _TERMINAL}
-        info = {"job_id": identifier, "status": status, "available": available}
-        if not available:
-            # A scheduler may cancel a dependency-blocked child before its
-            # worker can write terminal metadata. Export the parent's evidence
-            # and other finished children, without reading a possibly live tree.
-            info["unavailable_reason"] = (
-                "Child has no confirmed terminal metadata; files were not copied"
-            )
-        entries.append((name, directory, info))
+    pending = [(job.id, root, job.metadata)]
+    seen_owners = set()
+    while pending:
+        owner_id, owner_root, metadata = pending.pop()
+        if owner_id in seen_owners:
+            raise ValueError("Cyclic export ownership")
+        seen_owners.add(owner_id)
+        for identifier, raw_directory in metadata.get("child_run_directories", {}).items():
+            directory = Path(raw_directory).resolve()
+            if directory == owner_root or not directory.is_relative_to(owner_root):
+                raise ValueError("Declared export child must belong to its parent directory")
+            name = directory.relative_to(root).as_posix()
+            if name in names or (root / "results" / name).exists():
+                raise ValueError("Child export destination conflicts with other results")
+            names.add(name)
+            payload = _json(directory / "metadata.json")
+            if payload and (
+                payload.get("job_id") != identifier
+                or payload.get("metadata", {}).get("parent_job_id") != owner_id
+            ):
+                raise ValueError("Cannot verify export child ownership")
+            status = _terminal_status(directory, payload)
+            available = status in {s.value for s in _TERMINAL}
+            info = {"job_id": identifier, "status": status, "available": available}
+            if not available:
+                # A scheduler may cancel a dependency-blocked child before its
+                # worker can write terminal metadata. Export the parent's evidence
+                # and other finished children, without reading a possibly live tree.
+                info["unavailable_reason"] = (
+                    "Child has no confirmed terminal metadata; files were not copied"
+                )
+            entries.append((name, directory, info))
+            if payload:
+                pending.append((identifier, directory, payload.get("metadata", {})))
     return entries
 
 
