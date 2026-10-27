@@ -659,6 +659,7 @@ def query_jobs(
     parent_job_id: str | None = None,
     include_active_campaigns: bool = False,
     source_job_id: str | None = None,
+    source_job_ids: Sequence[str] | None = None,
 ) -> tuple[list[Job], int]:
     """Filter and page the registry in SQLite, including its complete match count.
 
@@ -683,15 +684,35 @@ def query_jobs(
         params.append(parent_job_id)
     elif not include_children:
         clauses.append("json_extract(metadata_json, '$.parent_job_id') IS NULL")
-    if source_job_id is not None:
-        clauses.append("EXISTS (SELECT 1 FROM json_each(jobs.metadata_json, '$.source_job_ids') source WHERE source.value = ?)")
-        params.append(source_job_id)
+    if source_job_id is not None or source_job_ids is not None:
+        identifiers = list(
+            dict.fromkeys(
+                [*([source_job_id] if source_job_id is not None else []), *(source_job_ids or [])]
+            )
+        )
+        if len(identifiers) > 500:
+            raise ValueError("Source job filters require at most 500 IDs")
+        if not identifiers:
+            clauses.append("0")
+        else:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(jobs.metadata_json, '$.source_job_ids') source WHERE source.value IN ("
+                + ",".join("?" for _ in identifiers)
+                + "))"
+            )
+            params.extend(identifiers)
     if statuses:
         status_clause = f"status IN ({','.join('?' for _ in statuses)})"
         params.extend(statuses)
         campaign_statuses = [value for value in statuses if value in {"PENDING", "RUNNING"}]
         if include_active_campaigns and campaign_statuses:
-            status_clause = "(" + status_clause + " OR (json_extract(metadata_json, '$.completion_scope')='submission' AND EXISTS (SELECT 1 FROM jobs child WHERE json_extract(child.metadata_json, '$.parent_job_id')=jobs.job_id AND child.status IN (" + ",".join("?" for _ in campaign_statuses) + "))))"
+            status_clause = (
+                "("
+                + status_clause
+                + " OR (json_extract(metadata_json, '$.completion_scope')='submission' AND EXISTS (SELECT 1 FROM jobs child WHERE json_extract(child.metadata_json, '$.parent_job_id')=jobs.job_id AND child.status IN ("
+                + ",".join("?" for _ in campaign_statuses)
+                + "))))"
+            )
             params.extend(campaign_statuses)
         clauses.append(status_clause)
     if tool:

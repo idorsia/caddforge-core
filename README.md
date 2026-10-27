@@ -913,7 +913,8 @@ A failed copy does not suppress other replicas. Family completion requires every
 expected component; committed result/attempt evidence overrides stale child metadata.
 Permission, missing-input, quota and ownership conflicts require attention. Foreign or
 user-modified files are preserved. Export retries never restart scientific work.
-New GUI tools use the common authenticated export API and Result export panel.
+GUI tools use the common authenticated export API. The manual export card is
+currently hidden; automatic exports and background recovery remain available.
 Core `plan_retirement`/`retire_artifacts` provide reusable, checksummed replacement
 commits and optional cleanup; controller maintenance retries pending retirement.
 Allocated workers use durable files without accessing the SQLite registry.
@@ -1270,3 +1271,12 @@ worker verification checks contents. Native graph roots must preserve an enclosi
 ports can supply the optional plugin `input_fingerprint(config)` callback returning
 absolute-path SHA256 mappings. The explicitly marked local coordinator may access the
 registry to register children; scientific/allocated workers remain registry-disabled.
+
+Source-job provenance is independent of execution ownership and input retention.
+Use `merge_source_job_ids` from `caddforge.core.job_provenance` when a controller adds
+source links to tool-authored metadata. Registry `query_jobs(source_job_ids=[...])`
+returns a deduplicated, paginated union with an exact count, useful for a prepared
+workflow and its primary calculation. Existing `source_job_id` callers remain valid.
+Controller maintenance repairs missing terminal metadata from explicit recorded source
+IDs under the shared locks; it never infers provenance from paths, copies trajectories
+or changes scientific records. Already recorded links and active attempts are preserved.

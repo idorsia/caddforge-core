@@ -9,6 +9,7 @@ from pathlib import Path
 from .artifact_retirement import read_retirement, retire_artifacts, retirement_roots
 from .execution_state import read_state, submission_lock
 from .job import Job, JobStatus
+from .job_provenance import restore_recorded_source_job_ids
 from .job_registry import due_maintenance, get_job, query_jobs, schedule_maintenance
 from .results_export import (
     export_results,
@@ -45,6 +46,10 @@ class MaintenanceController:
         root = Path(job.run_directory)
         if (root / "maintenance_cancelled.json").exists():
             return
+        try:
+            restore_recorded_source_job_ids(job, registry_path=self.registry_path)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            logger.debug("Source provenance repair deferred for %s", job.id, exc_info=True)
         report = export_status(job)
         retirement = any(
             read_retirement(p).get("state") != "complete" for p in retirement_roots(root)
