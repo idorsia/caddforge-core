@@ -8,9 +8,10 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .reporting import JobReporting
+if TYPE_CHECKING:
+    from .reporting import JobReporting
 
 logger = logging.getLogger(__name__)
 
