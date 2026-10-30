@@ -11,8 +11,8 @@ from caddforge.config import BaseConfig
 from caddforge.config import base as base_module
 from caddforge.core.dataset import Dataset
 from caddforge.core.tool import ToolSpec
-from caddforge.plugins import discover_tools, get_tool
 from caddforge.gui.extensions import discover_gui_extensions
+from caddforge.plugins import discover_tools, get_tool
 
 
 class DummyConfig(BaseConfig):
@@ -183,3 +183,16 @@ def test_gui_optional_capabilities_preserve_contract_and_validate_actions():
         GuiToolSpec("demo/source", "Source", "Example", result_actions=(action,action))
     with pytest.raises(ValueError, match="identifier"):
         GuiResultActionSpec("../analyze", "Analyze", "demo/analysis", lambda *args: {})
+
+
+def test_settings_capability_is_optional_and_rejects_duplicate_ownership():
+    from caddforge.gui import GuiSettingsSpec, GuiToolSpec
+    settings=GuiSettingsSpec('overrides','Protocol',lambda config: {})
+    assert GuiToolSpec('demo/test','Test','Test').settings==()
+    assert GuiToolSpec('demo/test','Test','Test',settings=(settings,)).settings[0] is settings
+    with pytest.raises(ValueError,match='unique'):
+        GuiToolSpec('demo/test','Test','Test',settings=(settings,settings))
+    first=GuiSettingsSpec('one','One',lambda config:{},('shared',))
+    second=GuiSettingsSpec('two','Two',lambda config:{},('shared',))
+    with pytest.raises(ValueError,match='ownership'):
+        GuiToolSpec('demo/test','Test','Test',settings=(first,second))

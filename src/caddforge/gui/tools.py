@@ -82,7 +82,7 @@ class GuiResultColumn:
 class GuiResultView:
     """Declare a result capability using canonical Result.paths keys."""
 
-    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory", "structure"]
+    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory", "structure", "matrix"]
     title: str = "Results"
     path_key: str | None = None
     columns: tuple[GuiResultColumn, ...] = ()
@@ -136,6 +136,22 @@ class GuiPreparationSpec:
 
 
 @dataclass(frozen=True)
+class GuiSettingsSpec:
+    """Host-rendered structured controls for an existing settings mapping."""
+
+    config_field: str
+    title: str
+    describe: Callable[[dict[str, Any]], dict[str, Any]] = field(repr=False)
+    managed_fields: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.config_field or not self.title or not callable(self.describe):
+            raise ValueError("Structured settings require a field, title and provider")
+        if len(set(self.managed_fields)) != len(self.managed_fields):
+            raise ValueError("Structured settings managed fields must be unique")
+
+
+@dataclass(frozen=True)
 class GuiToolSpec:
     """Expose one installed section/tool through the common workbench.
 
@@ -164,6 +180,7 @@ class GuiToolSpec:
     fixed_fields: dict[str, Any] = field(default_factory=dict)
     preparations: tuple[GuiPreparationSpec, ...] = ()
     catalog_visible: bool = True
+    settings: tuple[GuiSettingsSpec, ...] = ()
 
     def __post_init__(self) -> None:
         """Reject ambiguous identifiers and incompatible metadata early."""
@@ -181,3 +198,9 @@ class GuiToolSpec:
         preparation_ids = [spec.id for spec in self.preparations]
         if len(preparation_ids) != len(set(preparation_ids)):
             raise ValueError("GUI preparation IDs must be unique within a tool")
+        settings_fields = [spec.config_field for spec in self.settings]
+        if len(settings_fields) != len(set(settings_fields)):
+            raise ValueError("Structured settings fields must be unique within a tool")
+        owned_settings = [key for spec in self.settings for key in (spec.config_field, *spec.managed_fields)]
+        if len(owned_settings) != len(set(owned_settings)):
+            raise ValueError("Structured settings controls must have unique field ownership")

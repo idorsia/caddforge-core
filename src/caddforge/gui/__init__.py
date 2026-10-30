@@ -15,10 +15,12 @@ from .tools import (
     GuiResultActionSpec,
     GuiResultColumn,
     GuiResultView,
+    GuiSettingsSpec,
     GuiToolSpec,
 )
 
 __all__ = [
+    "GuiSettingsSpec",
     "GuiEditorSpec",
     "GuiExtension",
     "GuiExtensionSpec",
