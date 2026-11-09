@@ -1,5 +1,7 @@
 # CADDForge Core
 
+Version **0.24.0**, included in toolbox bundle **0.25.0**.
+
 CADDForge Core provides the **shared abstractions, config models, and CLI** that all CADDForge
 plugin tools build on. It is intentionally lightweight and backend-agnostic so that tool-specific
 packages (e.g., `cadd_qm`, `cadd_md`, `cadd_fep`, `cadd_descriptors`) can focus on scientific logic
@@ -1118,7 +1120,7 @@ PyPI Trusted Publisher for the `idorsia` repository, `release.yml` workflow
 and `pypi` environment before pushing release tags. Core is published before the plugins; its runtime dependencies are resolved
 from public PyPI.
 
-### Dependent task execution (unreleased 0.23.0)
+### Dependent task execution
 
 `caddforge.core.task_graph` provides `Task` and `submit_task_graph` for an internal
 DAG of callable jobs. All nodes have independently registered jobs, validated configurations,
@@ -1157,7 +1159,7 @@ coordinator is reported as failed. An independent live local child is preserved 
 before a replacement coordinator can be submitted. Scientific preparation, calibration and
 reduction policies remain in tools; core has no GaMD-specific scientific dependencies.
 
-### GUI workbench contracts (unreleased source)
+### GUI workbench contracts
 
 `caddforge.gui` exposes `GuiToolSpec`, `GuiFieldGroup`, `GuiResultView`,
 `GuiResultColumn` and `GuiEditorSpec` for host-owned tool setup and analysis. These
@@ -1247,7 +1249,7 @@ fresh-job restart APIs remain separate and unchanged.
 
 ## Durable registered tool chains
 
-The coordinated unreleased source adds `caddforge pipeline run plan.yaml --detach`
+Core 0.24.0 provides `caddforge pipeline run plan.yaml --detach`
 and `caddforge.pipeline.submit_pipeline(spec, registry_path=..., runs_root=...)`.
 They return a registered `pipeline/run` parent immediately. A small local coordinator
 uses the existing pipeline configuration/artifact binder and submits each tool with
