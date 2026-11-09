@@ -16,6 +16,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def validate_measurement(event: dict[str, Any]) -> tuple[float, float, float, float]:
+    """Validate the native production clock without interpreting engine identities."""
+    values = tuple(event.get(name, 0 if name == "initial" else None)
+                   for name in ("current", "total", "initial", "elapsed_seconds"))
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) for value in values):
+        raise ValueError("Invalid engine counter")
+    current, total, initial, elapsed = values
+    if not 0 <= initial <= current <= total or total <= 0 or elapsed < 0 or (current > initial and elapsed <= 0):
+        raise ValueError("Inconsistent engine measurement")
+    return current, total, initial, elapsed
+
+
 class EngineTelemetry:
     """Append small JSON records on local storage without interrupting an engine."""
 
@@ -181,6 +194,7 @@ class EngineProgressReader:
                 ("observed_at_epoch", None),
             )
         )
+        validate_measurement(event)
         unit = event.get("unit", "steps")
         if (
             not isinstance(unit, str)
