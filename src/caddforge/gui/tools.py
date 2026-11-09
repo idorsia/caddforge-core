@@ -82,7 +82,7 @@ class GuiResultColumn:
 class GuiResultView:
     """Declare a result capability using canonical Result.paths keys."""
 
-    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory", "structure", "matrix"]
+    kind: Literal["metrics", "table", "poses", "images", "network", "timeseries", "trajectory", "structure", "matrix", "alignments"]
     title: str = "Results"
     path_key: str | None = None
     columns: tuple[GuiResultColumn, ...] = ()
