@@ -787,9 +787,11 @@ class PipelineExecutor:
             if result_key not in result.paths:
                 if not required:
                     continue
+                reasons = result.extra.get("unavailable_outputs", {})
+                reason = reasons.get(result_key) if isinstance(reasons, dict) else None
                 raise ValueError(
                     f"Stage '{stage.id}' output '{alias}' maps to missing result path key "
-                    f"'{result_key}'."
+                    f"'{result_key}'." + (f" {reason}" if isinstance(reason, str) else "")
                 )
             path = result.paths[result_key]
             paths: list[Path] = []

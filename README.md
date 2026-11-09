@@ -1280,3 +1280,9 @@ workflow and its primary calculation. Existing `source_job_id` callers remain va
 Controller maintenance repairs missing terminal metadata from explicit recorded source
 IDs under the shared locks; it never infers provenance from paths, copies trajectories
 or changes scientific records. Already recorded links and active attempts are preserved.
+
+Preparation artifact availability: tool results may explain inapplicable outputs in
+`Result.extra["unavailable_outputs"]` as a mapping from result path keys to text
+reasons. Required pipeline outputs still fail if absent; their errors include the
+recorded reason. Optional outputs remain optional unless an explicit stage mapping
+requires them. This adds diagnostics without weakening artifact bindings.
