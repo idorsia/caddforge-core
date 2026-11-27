@@ -37,15 +37,21 @@ class SubmissionOperation:
         except Exception as error:
             # A possibly accepted scheduler call must never become a retryable
             # pre-submission failure.
-            if not (Path(self.parent.run_directory) / "distribution-plan.json").exists() and read_state(self.parent).get("phase") not in {"submitting", "uncertain"}:
+            root = Path(self.parent.run_directory)
+            if not (root / "distribution-plan.json").exists() and read_state(self.parent).get("phase") not in {
+                "submitting", "uncertain",
+            }:
                 from .job_registry import get_job_tree
                 family = get_job_tree(self.parent.id, registry_path=self.config.registry_path)
-                if not any(read_state(child).get("phase") in {"submitting", "uncertain"} for child in family):
+                if not any(
+                    read_state(child).get("phase") in {"submitting", "uncertain", "submitted", "running", "publishing"}
+                    for child in family if child.id not in {job.id, self.parent.id}
+                ):
                     persist_preparation_failure(self.parent, error, registry_path=self.config.registry_path)
             raise
 
 
-def defer_distribution(workflow: Any, config: Any, parent: Job, *, backend_options: Any,
+def defer_workflow_submission(workflow: Any, config: Any, parent: Job, *, backend_options: Any,
                        submission_cwd: Path | None, input_ports: tuple) -> Job:
     from .backends.local import LocalBackend
     parent.metadata["submission_phase"] = "preparing"
@@ -60,3 +66,7 @@ def defer_distribution(workflow: Any, config: Any, parent: Job, *, backend_optio
     LocalBackend(async_mode=True, registry_path=config.registry_path).submit(operation,
         SubmissionOperation(workflow, config, parent, backend_options, submission_cwd, input_ports).run)
     return parent
+
+
+# Keep the original internal entry point for existing callers.
+defer_distribution = defer_workflow_submission
