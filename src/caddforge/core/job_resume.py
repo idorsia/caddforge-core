@@ -82,6 +82,9 @@ def _inputs(job: Job, registry_path: Path, runs_root: Path):
         raise ValueError("Resume source is outside the workspace")
     tool = get_tool(current.metadata.get("section", ""), current.tool_name)
     spec = getattr(tool.plugin, "resume_spec", None)
+    if (current.metadata.get("distribution_stage") or current.metadata.get("distribution_requested")) and (Path(current.run_directory) / "distribution-plan.json").is_file():
+        from .distribution import resume_spec
+        spec = resume_spec()
     if spec is None:
         raise ValueError("This tool does not expose checkpoint resume")
     jobs = get_job_tree(current.id, registry_path=registry_path)
@@ -171,7 +174,13 @@ def plan_job_resume(job: Job, *, registry_path: Path, runs_root: Path,
             )
     for item in jobs:
         state = read_state(item)
-        versions.append((item.id, state.get("attempt_id"), state.get("phase"), item.status.value))
+        monitoring = (spec.coordinator_only and item.id != current.id and
+                      observations.get(item.id) in {JobStatus.PENDING, JobStatus.RUNNING})
+        # Starting an already acknowledged child does not change a review whose
+        # only action is to reattach its coordinator. Terminal outcomes still do.
+        versions.append((item.id, state.get("attempt_id"),
+                         "active" if monitoring else state.get("phase"),
+                         "active" if monitoring else item.status.value))
         if (Path(item.run_directory) / "maintenance_cancelled.json").exists():
             blockers.append(f"Maintenance was cancelled by deletion: {item.id}")
         backend = backends[item.backend]
@@ -275,14 +284,14 @@ def resume_recorded_job(
         token = _GUARD.set(guard if spec.execution_graph else None)
         try:
             if spec.execution_graph:
-                prepared = workflow.prepare_job()
+                prepared = current if current.metadata.get("distribution_stage") else workflow.prepare_job()
                 if prepared.id != current.id:
                     raise ValueError("Resume must retain the original job identity")
                 resumed = submit_prepared_workflow_job(
                     workflow,
                     workflow.config,
                     prepared,
-                    backend_name=current.backend,
+                    backend_name=cfg.backend if spec.coordinator_only else current.backend,
                     local_async=local_async,
                     input_ports=tuple(getattr(tool.plugin, "input_ports", ())),
                 )
@@ -300,7 +309,7 @@ def resume_recorded_job(
                         workflow,
                         cfg,
                         current,
-                        backend_name=current.backend,
+                        backend_name=cfg.backend if spec.coordinator_only else current.backend,
                         local_async=local_async,
                         input_ports=tuple(getattr(tool.plugin, "input_ports", ())),
                     )

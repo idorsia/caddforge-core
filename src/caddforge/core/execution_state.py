@@ -82,6 +82,8 @@ def _begin_attempt(job: Job) -> None:
                 "log_sources.json",
                 "slurm_payload.pkl",
                 "slurm_job.sh",
+                "slurm_array.sh",
+                "array-submission.json",
                 "local_payload.pkl",
             )
         ]
@@ -114,7 +116,7 @@ def _begin_attempt(job: Job) -> None:
         for path in present:
             if path.name not in {"execution_attempt.json", "metadata.json", "config.json"}:
                 path.unlink(missing_ok=True)
-    for key in ("slurm_job_id", "local_pid", "execution_host", "local_start_ticks"):
+    for key in ("slurm_job_id", "slurm_array_job_id", "slurm_array_task_id", "local_pid", "execution_host", "local_start_ticks"):
         job.metadata.pop(key, None)
     job.metadata["attempt_id"] = uuid4().hex
     job.status, job.started_at, job.finished_at = JobStatus.PENDING, None, None

@@ -154,6 +154,7 @@ def submit_task_graph(
     backend_options: BackendOptions | None = None,
     local_async: bool = False,
     emit: Callable[[str], None] | None = None,
+    bulk_options: dict[str, Any] | None = None,
 ) -> Job:
     """Validate, lock and submit all nodes with a backend-owned dependency policy."""
     if parent.backend == "unsubmitted":
@@ -176,10 +177,13 @@ def submit_task_graph(
             return parent
         if _task_active(parent, finalizer.config, backend_options):
             return parent
+        operation = parent.metadata.get("submission_operation_id")
+        operation_directories = {key: value for key, value in parent.metadata.get("child_run_directories", {}).items()
+                                 if key == operation}
         parent.metadata.update(
             job_kind="execution_graph",
-            child_job_ids=[t.job.id for t in tasks],
-            child_run_directories={t.job.id: str(t.job.run_directory) for t in tasks},
+            child_job_ids=[*operation_directories, *[t.job.id for t in tasks]],
+            child_run_directories={**operation_directories, **{t.job.id: str(t.job.run_directory) for t in tasks}},
         )
         atomic_write_json(
             Path(parent.run_directory) / "execution_graph.json",
@@ -242,7 +246,24 @@ def submit_task_graph(
             )
         else:
             handles: dict[str, Any] = {}
+            if bulk_options is not None:
+                if any(task.dependencies for task in tasks):
+                    raise ValueError("Bulk graph tasks must be independent")
+                backend = build_backend(parent.backend, finalizer.config, options=backend_options)
+                entries = []
+                for task in tasks:
+                    previous = read_task_result(task.job)
+                    if previous is not None and previous.status == JobStatus.COMPLETED:
+                        continue
+                    if task.job.id in active:
+                        handles[task.job.id] = backend.restore_handle(task.job)
+                    else:
+                        entries.append((task.job, TaskRunner(task, effective_nodes)))
+                if entries:
+                    handles.update(backend.submit_bulk(entries, **bulk_options))
             for task in [*tasks, finalizer]:
+                if task.job.id in handles:
+                    continue
                 previous = read_task_result(task.job)
                 if previous is not None and previous.status == JobStatus.COMPLETED:
                     continue

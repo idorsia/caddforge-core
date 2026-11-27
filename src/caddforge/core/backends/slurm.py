@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import logging
 import shlex
 import shutil
@@ -22,7 +24,7 @@ from ..env_pack import (
     sidecar_path_for,
 )
 from ..filesystem import best_effort_chmod
-from ..execution_state import begin_attempt, restore_handle, save_handle, set_phase
+from ..execution_state import begin_attempt, restore_handle, save_handle, set_phase, read_state
 from ..job import Job, JobStatus
 from ..job_registry import get_job, record_job, update_status
 from ..result import Result
@@ -51,6 +53,11 @@ def _suppress_callable_registry_path(run_callable: Callable[[Job], Result]) -> I
         getattr(wrapped_callable, "__self__", None),
     ]
     bound_self = getattr(wrapped_callable or run_callable, "__self__", None)
+    if getattr(bound_self, "registry_coordinator", False):
+        # Retain the logical registry location for resume fingerprints, while
+        # slurm_runner still disables SQLite and the coordinator uses job files.
+        yield
+        return
     if bound_self is not None:
         candidates.append(getattr(bound_self, "config", None))
     for candidate in candidates:
@@ -256,9 +263,121 @@ class SlurmBackend(Backend):
         record_job(job, registry_path=self.registry_path)
         return SlurmJobHandle(job.id, slurm_job_id)
 
+    def submit_bulk(self, entries: list[tuple[Job, Callable[[Job], Result]]], *,
+                    max_concurrent: int | None = None, task_limit: int = 1000) -> dict[str, SlurmJobHandle]:
+        """Submit independent prepared callables as bounded, journalled arrays.
+
+        Later array groups wait for earlier groups, preserving a global concurrency
+        limit. Never retry an unacknowledged sbatch invocation here.
+        """
+        from ..filesystem import atomic_write_json
+        self._assert_slurm_available()
+        if task_limit < 1 or (max_concurrent is not None and max_concurrent < 1):
+            raise ValueError("Array limits must be positive")
+        if any(o.startswith(("--array", "-a", "--dependency")) for o in self.sbatch_options):
+            raise ValueError("Array/dependency options are owned by bulk submission")
+        control = shutil.which("scontrol")
+        if control:
+            try:
+                response = subprocess.run([control, "show", "config"], capture_output=True, text=True, timeout=10)
+                if response.returncode == 0:
+                    for pattern in (r"MaxArraySize\s*=\s*(\d+)", r"max_array_tasks=(\d+)"):
+                        match = re.search(pattern, response.stdout)
+                        if match:
+                            task_limit = min(task_limit, int(match[1]))
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # Explicit configured cap remains authoritative if discovery is unavailable.
+        if task_limit < 1:
+            raise ValueError("Slurm job arrays are disabled on this cluster")
+        handles = {}
+        predecessor = None
+        for offset in range(0, len(entries), task_limit):
+            group = entries[offset:offset + task_limit]
+            scripts = []
+            for job, run in group:
+                root = self._prepare_run_directory(job)
+                job.backend = self.name
+                begin_attempt(job)
+                self._prepare_env_pack(job)
+                payload = root / "slurm_payload.pkl"
+                script = root / "slurm_job.sh"
+                self._write_payload(payload, job, run)
+                self._write_script(script, payload, root)
+                scripts.append(str(script))
+                record_job(job, registry_path=self.registry_path)
+            root = Path(group[0][0].run_directory)
+            journal = root / "array-submission.json"
+            intent = {"version": 1, "phase": "prepared", "tasks": [j.id for j, _ in group], "scripts": scripts,
+                      "attempts": {j.id: j.metadata["attempt_id"] for j, _ in group}}
+            atomic_write_json(journal, intent)
+            dispatcher = root / "slurm_array.sh"
+            # bash case dispatch avoids evaluating any manifest values as shell code.
+            lines = ["#!/bin/bash", f"#SBATCH --nodes={self.nodes}",
+                     f"#SBATCH --ntasks={self.ntasks}", f"#SBATCH --cpus-per-task={self.cpus_per_task}",
+                     "set -euo pipefail", 'case "$SLURM_ARRAY_TASK_ID" in']
+            for index, (job, _) in enumerate(group):
+                directory = Path(job.run_directory)
+                lines.append(f"{index}) exec bash {shlex.quote(scripts[index])} >{shlex.quote(str(directory / 'stdout.log'))} 2>{shlex.quote(str(directory / 'stderr.log'))} ;;")
+            lines.extend(['*) exit 64 ;;', 'esac'])
+            dispatcher.write_text("\n".join(lines) + "\n")
+            original = self.sbatch_options
+            self.sbatch_options = [*original, "--output=" + str(root / "array_%A_%a.stdout.log"),
+                                  "--error=" + str(root / "array_%A_%a.stderr.log"),
+                                  f"--array=0-{len(group)-1}" + (f"%{max_concurrent}" if max_concurrent else "")]
+            if predecessor:
+                self.sbatch_options.append(f"--dependency=afterany:{predecessor}")
+            try:
+                for job, _ in group:
+                    set_phase(job, "submitting", array_intent=str(journal))
+                intent["phase"] = "submitting"
+                atomic_write_json(journal, intent)
+                identifier = self._submit_script(dispatcher, root)
+                intent.update(phase="acknowledged", slurm_array_job_id=identifier)
+                atomic_write_json(journal, intent)
+                for index, (job, _) in enumerate(group):
+                    task_id = f"{identifier}_{index}"
+                    save_handle(job, slurm_job_id=task_id, slurm_array_job_id=identifier, slurm_array_task_id=index)
+                    record_job(job, registry_path=self.registry_path)
+                    handles[job.id] = SlurmJobHandle(job.id, task_id)
+                predecessor = identifier
+            except SubmissionRejectedError as error:
+                from ..lifecycle import persist_result
+                intent.update(phase="rejected", error=str(error))
+                atomic_write_json(journal, intent)
+                for job, _ in group:
+                    set_phase(job, "rejected")
+                    persist_result(job, Result(job.id, job.tool_name, JobStatus.FAILED,
+                                   extra={"submission_error": str(error)}), registry_path=self.registry_path)
+                raise
+            finally:
+                self.sbatch_options = original
+        return handles
+
     def restore_handle(self, job: Job) -> SlurmJobHandle | None:
         restore_handle(job)
         identifier = job.metadata.get("slurm_job_id")
+        if not identifier:
+            state = read_state(job)
+            intent_path = state.get("array_intent")
+            if intent_path:
+                path = Path(intent_path)
+                family = Path(job.run_directory).resolve().parent
+                if path.is_symlink() or not path.resolve().is_relative_to(family):
+                    raise ValueError("Array acknowledgement escapes its task family")
+                if path.stat().st_size > 16 * 1024 * 1024:
+                    raise ValueError("Array acknowledgement exceeds inspection budget")
+                intent = json.loads(path.read_text())
+                if (intent.get("phase") == "acknowledged" and
+                    intent.get("attempts", {}).get(job.id) == state.get("attempt_id")):
+                    index = intent["tasks"].index(job.id)
+                    expected_script = Path(job.run_directory).resolve() / "slurm_job.sh"
+                    if Path(intent["scripts"][index]).resolve() != expected_script:
+                        raise ValueError("Array acknowledgement task mapping changed")
+                    array_id = str(intent["slurm_array_job_id"])
+                    if not array_id.isdigit():
+                        raise ValueError("Invalid acknowledged Slurm array identifier")
+                    identifier = f"{array_id}_{index}"
+                    save_handle(job, slurm_job_id=identifier, slurm_array_job_id=array_id, slurm_array_task_id=index)
         return SlurmJobHandle(job.id, str(identifier)) if identifier else None
 
     def observe_status(self, job: Job) -> JobStatus | None:
@@ -281,7 +400,7 @@ class SlurmBackend(Backend):
                     [
                         self.sacct_path,
                         "--noheader",
-                        "--format=JobIDRaw,State",
+                        "--array", "--format=JobID%100,State",
                         "--jobs",
                         ",".join(batch),
                         "--parsable2",
@@ -298,7 +417,7 @@ class SlurmBackend(Backend):
                 missing = [identifier for identifier in batch if identifier not in states]
                 if missing:
                     queued = subprocess.run(
-                        [self.squeue_path, "-h", "-j", ",".join(missing), "-o", "%i|%T"],
+                        [self.squeue_path, "--array", "-h", "-j", ",".join(missing), "-o", "%i|%T"],
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -807,7 +926,14 @@ class SlurmBackend(Backend):
             *self.sbatch_options,
             str(script_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        import os
+        from ..execution_family import CURRENT
+        controller = CURRENT.get() is not None
+        environment = {key: value for key, value in os.environ.items()
+                       if not controller or (not key.startswith("SBATCH_") and key not in {
+                           "SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU", "SLURM_MEM_PER_GPU",
+                           "SLURM_CPUS_PER_TASK", "SLURM_TRES_PER_TASK"})}
+        result = subprocess.run(cmd, capture_output=True, text=True, env=environment, timeout=60)
         if result.returncode != 0:
             raise SubmissionRejectedError(f"sbatch submission failed: {result.stderr.strip()}")
 

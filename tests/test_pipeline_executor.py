@@ -83,6 +83,10 @@ class ListConsumerConfig(BaseConfig):
     ligand_paths: list[Path]
 
 
+class OptionalListConsumerConfig(BaseConfig):
+    ligand_paths: list[Path] | None = None
+
+
 class ConsumerWorkflow(Workflow):
     tool_name = "consumer"
 
@@ -758,8 +762,9 @@ def test_pipeline_binds_paired_path_collection_to_list_path_field_for_scattered_
     ("reducer", "suffix"),
     [("csv", ".csv"), ("tsv", ".tsv"), ("sdf", ".sdf"), ("jsonl", ".jsonl")],
 )
+@pytest.mark.parametrize("config_cls", [ListConsumerConfig, OptionalListConsumerConfig])
 def test_pipeline_binds_merged_file_as_single_list_path(
-    tmp_path: Path, reducer: str, suffix: str
+    tmp_path: Path, reducer: str, suffix: str, config_cls: type[BaseConfig]
 ) -> None:
     merged_path = tmp_path / f"merged{suffix}"
     chunk_paths = [tmp_path / f"chunk_{index}{suffix}" for index in range(2)]
@@ -789,10 +794,22 @@ def test_pipeline_binds_merged_file_as_single_list_path(
         {},
         stage,
         ListConsumerTool(),
-        ListConsumerConfig,
+        config_cls,
     )
 
     assert raw_config["ligand_paths"] == [merged_path]
+
+
+@pytest.mark.parametrize("config_cls", [ListConsumerConfig, OptionalListConsumerConfig])
+def test_pipeline_binds_path_collection_without_scatter(tmp_path: Path, config_cls: type[BaseConfig]) -> None:
+    paths = [tmp_path / "first.sdf", tmp_path / "second.sdf"]
+    executor = PipelineExecutor(PipelineSpec(stages=[]))
+    executor.artifacts["extract.poses"] = ArtifactRef(
+        id="extract.poses", kind=ArtifactKind.POSE_COLLECTION, producer_stage_id="extract",
+        path=tmp_path / "manifest.csv", paths=paths, metadata={"path_collection": True})
+    stage = PipelineStageSpec(id="consume", tool="dummy/list-consumer", inputs={"ligands": "extract.poses"})
+    raw = executor._bind_tool_inputs({}, stage, ListConsumerTool(), config_cls)
+    assert config_cls.model_validate(raw).ligand_paths == paths
 
 
 def test_pipeline_binds_merged_file_to_paired_secondary_path(tmp_path: Path) -> None:

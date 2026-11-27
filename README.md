@@ -1,6 +1,6 @@
 # CADDForge Core
 
-Version **0.24.0**, included in toolbox bundle **0.25.0**.
+Version **0.25.0**, included in toolbox bundle **0.26.0**.
 
 CADDForge Core provides the **shared abstractions, config models, and CLI** that all CADDForge
 plugin tools build on. It is intentionally lightweight and backend-agnostic so that tool-specific
@@ -1249,7 +1249,7 @@ fresh-job restart APIs remain separate and unchanged.
 
 ## Durable registered tool chains
 
-Core 0.24.0 provides `caddforge pipeline run plan.yaml --detach`
+Core 0.25.0 provides `caddforge pipeline run plan.yaml --detach`
 and `caddforge.pipeline.submit_pipeline(spec, registry_path=..., runs_root=...)`.
 They return a registered `pipeline/run` parent immediately. A small local coordinator
 uses the existing pipeline configuration/artifact binder and submits each tool with
@@ -1288,3 +1288,76 @@ Preparation artifact availability: tool results may explain inapplicable outputs
 reasons. Required pipeline outputs still fail if absent; their errors include the
 recorded reason. Optional outputs remain optional unless an explicit stage mapping
 requires them. This adds diagnostics without weakening artifact bindings.
+
+## Declared distributed execution (release candidate)
+
+`BaseConfig.distribution` opts into independent work explicitly declared by the
+installed plugin's `SplitContract`. Existing input/output ports remain authoritative.
+Contracts supply a lazy `prepare(config, directory, options)` iterator of validated
+chunk configurations and `collect(parent, config, children) -> Result` scientific
+policy. Core owns the durable coordinator, task graph, attempts and backend handles.
+File splitting and merging live in `caddforge.core.partitioning`; historical imports
+from the pipeline executor remain available.
+
+Distribution is disabled by default. Set exactly one of `chunk_size`/`chunks`,
+optionally `by` to select an applicable contract. `submission` is `auto`,
+`individual`, or `array`; explicit arrays require Slurm. `max_concurrent` limits
+array concurrency, and `array_task_limit` (1000 by default) must respect cluster
+policy. Separate groups are chained with all-done dependencies. PhESa is the first
+supported adapter. Other tools must explicitly declare eligibility; lists alone
+never imply independent work. Ordinary direct workflow calls do not orchestrate
+arrays. The shared submission API, CLI and GUI select the same implementation.
+
+Distributed adapters declare `verify(job, config, result)` to validate committed
+artifacts in workers before reuse. Declare `retains_inputs=True` only when the
+prepared chunks and shared inputs are independent verified copies; recovery may
+then proceed after original external sources disappear. Inspection stays bounded
+and does not hash scientific files in HTTP requests.
+
+New distribution-only policies can set `legacy_scatter=False` to preserve the
+previous uncontracted pipeline reduction behavior. Distributed scatter leaves
+`strategy: auto`; the tool owns record parsing and scientific work-unit boundaries.
+
+
+### Slurm execution independence (release candidate)
+
+Standalone distributed Slurm jobs submit all chunk arrays (or individual jobs)
+and an all-done collector before reporting submission success. The collector uses
+the original parent identity and writes the canonical pooled result directly;
+there is no local pipeline wrapper or completion monitor. Input preparation can
+still take time before submission is acknowledged.
+
+Pipelines select a Slurm coordinator when all scientific stages use Slurm. Mixed
+scientific backends are rejected. Generic built-ins run on the coordinator. The
+coordinator uses atomic execution-family declarations on shared storage, without
+accessing the central SQLite registry. CLI/GUI reconciliation imports owned child
+declarations; no status query performs science or advances the pipeline.
+
+```yaml
+orchestration:
+  backend: auto
+  compute:
+    slurm_partition: coordinator
+    slurm_time: '2-00:00:00'
+    slurm_cpus_per_task: 1
+    sbatch_options: ['--mem=4G']
+```
+
+Coordinator defaults are one node/task/CPU, no inherited GPU requests, and the
+scheduler's default memory and wall time. Partition, account and environment are
+inherited from the first scientific stage; `orchestration.compute` overrides them.
+Set a wall time covering the entire pipeline. Stage compute settings remain
+independent. A foreground pipeline command waits for the remote coordinator;
+`--detach` returns after coordinator acknowledgement. Disconnecting the caller
+does not stop remote execution.
+
+Compute nodes must provide Slurm client commands, the required plugin environment,
+and access to shared run/input paths. Missing prerequisites fail explicitly without
+falling back to the submitting machine. Interrupted or ambiguous submissions retain
+their evidence and require reconciliation before retrying. Existing recorded job
+hierarchies are not rewritten automatically.
+
+GUI submission preparation runs in a short-lived local operation. A `preparing`
+submission phase is not acknowledgement of the complete Slurm graph; the operation
+exits after dispatch and never monitors scientific completion. Only acknowledged
+submissions have the submitting-machine independence guarantee.

@@ -62,7 +62,7 @@ def build_slurm_backend_from_config(
         sbatch_options.append(f"--account={config.slurm_account}")
 
     setup_commands = list(config.slurm_setup_commands)
-    python_executable: str | None = None
+    python_executable: str | None = getattr(config, "slurm_python_executable", None)
     env_pack_path: Path | None = None
     env_pack = config.slurm_env_pack_path
     wheelhouse = config.slurm_wheelhouse_path

@@ -146,13 +146,36 @@ def _pid_is_alive(pid: object) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        return True  # An unavailable probe is not evidence of a stopped owner.
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        if state in {"Z", "X"}:
+            return False
+    except (OSError, IndexError):
+        pass
     return True
+
+
+def _pid_namespace() -> str | None:
+    """Identify the namespace in which a process id is meaningful."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
 
 
 def _is_same_host_live_owner(owner: dict[str, Any]) -> bool:
     """Return whether lock metadata points to a currently live same-host process."""
-    return owner.get("hostname") == _HOSTNAME and _pid_is_alive(owner.get("pid"))
+    if owner.get("pid_namespace") is not None and owner["pid_namespace"] != _pid_namespace():
+        return False  # Unverifiable owners retain the ordinary stale-lock grace period.
+    if owner.get("hostname") != _HOSTNAME or not _pid_is_alive(owner.get("pid")):
+        return False
+    if owner.get("start_ticks") is not None:
+        from .execution_state import process_start_ticks
+        observed = process_start_ticks(owner["pid"])
+        if observed is not None and observed != owner["start_ticks"]:
+            return False
+    return True
 
 
 def _format_lock_owner(owner: dict[str, Any]) -> str:
@@ -164,9 +187,12 @@ def _format_lock_owner(owner: dict[str, Any]) -> str:
 
 def _write_lock_owner(lock_path: Path, registry: Path, token: str) -> None:
     """Persist diagnostic metadata for a held lock."""
+    from .execution_state import process_start_ticks
     payload = {
         "hostname": _HOSTNAME,
         "pid": os.getpid(),
+        "start_ticks": process_start_ticks(os.getpid()),
+        "pid_namespace": _pid_namespace(),
         "token": token,
         "created_at": datetime.now().astimezone().isoformat(),
         "registry_path": str(registry),
@@ -316,7 +342,12 @@ def _registry_lock(
         except FileExistsError:
             owner = _read_lock_owner(lock_path)
             age = _lock_age_seconds(lock_path, owner)
-            if age >= stale_seconds and not _is_same_host_live_owner(owner):
+            live = _is_same_host_live_owner(owner)
+            stopped_local = (owner.get("hostname") == _HOSTNAME
+                             and owner.get("pid_namespace") is not None
+                             and owner["pid_namespace"] == _pid_namespace()
+                             and isinstance(owner.get("pid"), int) and owner["pid"] > 0 and not live)
+            if (age >= stale_seconds or stopped_local) and not live:
                 if _break_stale_lock(lock_path, registry, owner):
                     continue
             if time.monotonic() >= deadline:
@@ -456,6 +487,10 @@ def record_job(job: Job, registry_path: Path | None = None) -> None:
         job: Job instance to record.
         registry_path: Optional explicit path to the registry SQLite file.
     """
+    from .execution_family import CURRENT
+    if CURRENT.get() is not None:
+        CURRENT.get().record(job)
+        return
     if registry_access_disabled():
         return
     payload = job.to_metadata_dict()
@@ -508,6 +543,15 @@ def update_status(
         finished_at: Optional finish time to record.
         registry_path: Optional explicit path to the registry SQLite file.
     """
+    from .execution_family import CURRENT
+    if CURRENT.get() is not None:
+        job = CURRENT.get().get(job_id)
+        if job:
+            job.status = status
+            job.started_at = started_at or job.started_at
+            job.finished_at = finished_at or job.finished_at
+            job.save_metadata(Path(job.run_directory) / "metadata.json")
+        return
     if registry_access_disabled():
         return
 
@@ -578,6 +622,9 @@ def get_job(job_id: str, registry_path: Path | None = None) -> Job | None:
     Returns:
         Job | None: Job if found, otherwise None.
     """
+    from .execution_family import CURRENT
+    if CURRENT.get() is not None:
+        return CURRENT.get().get(job_id)
     if registry_access_disabled():
         return None
 
@@ -598,7 +645,18 @@ def get_job(job_id: str, registry_path: Path | None = None) -> Job | None:
     row = _retry_registry_operation(_get, description=f"get job {job_id}")
     if not row:
         return None
-    return _row_to_job(row)
+    job = _row_to_job(row)
+    if job.run_directory and (Path(job.run_directory) / "execution-family.json").exists():
+        from .execution_family import reconcile_family
+        reconcile_family(job, registry_path)
+        metadata = Path(job.run_directory) / "metadata.json"
+        if metadata.is_symlink() or metadata.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError("Invalid execution family root metadata")
+        latest = Job.from_metadata_dict(json.loads(metadata.read_text()))
+        if latest.id != job.id:
+            raise ValueError("Execution family root identity mismatch")
+        job.metadata.update(latest.metadata)
+    return job
 
 
 def list_jobs(
@@ -804,6 +862,14 @@ def _read_job_tree(conn: sqlite3.Connection, job_id: str) -> list[Job]:
 
 def get_job_tree(job_id: str, *, registry_path: Path | None = None) -> list[Job]:
     """Read descendants declared by parent links or legacy child-ID lists, cycle safely."""
+    from .execution_family import CURRENT, reconcile_family
+    if CURRENT.get() is not None:
+        return CURRENT.get().tree(job_id)
+    if registry_access_disabled():
+        return []
+    root = get_job(job_id, registry_path=registry_path)
+    if root:
+        reconcile_family(root, registry_path)
     def query() -> list[Job]:
         with _registry_lock(registry_path), _connect(registry_path) as conn:
             return _read_job_tree(conn, job_id)

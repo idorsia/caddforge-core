@@ -1,5 +1,44 @@
 from __future__ import annotations
 
+
+def test_recent_zombie_owner_does_not_block_coordinator_recovery(tmp_path):
+    """An unreaped stopped coordinator cannot release or advance its lock."""
+    import json
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    import caddforge.core.job_registry as module
+    if not Path("/proc/self/stat").exists():
+        import pytest
+        pytest.skip("Linux process-state qualification")
+    registry = tmp_path / "registry.sqlite"
+    lock = module._lock_path(registry)
+    lock.mkdir()
+    module._write_lock_owner(lock, registry, "stopped-owner")
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        for _ in range(200):
+            if not module._pid_is_alive(process.pid):
+                break
+            time.sleep(0.01)
+        assert not module._pid_is_alive(process.pid)
+        owner = module._read_lock_owner(lock)
+        owner.update(pid=process.pid, start_ticks=None)
+        (lock / "owner.json").write_text(json.dumps(owner))
+        with module._registry_lock(registry, timeout_seconds=1, stale_seconds=300):
+            assert module._read_lock_owner(lock)["token"] != "stopped-owner"
+    finally:
+        process.wait(timeout=5)
+
+
+def test_reused_pid_does_not_own_an_earlier_registry_lock(monkeypatch):
+    import caddforge.core.job_registry as module
+    import caddforge.core.execution_state as execution
+    monkeypatch.setattr(module, "_pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(execution, "process_start_ticks", lambda pid: "new-process")
+    assert not module._is_same_host_live_owner({"hostname": module._HOSTNAME, "pid": 123, "start_ticks": "old-process"})
+
 import json
 import multiprocessing
 import os

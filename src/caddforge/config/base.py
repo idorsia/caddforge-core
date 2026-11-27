@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, get_args, get_origin
 
 import yaml
+from .distribution import DistributionConfig
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.fields import PydanticUndefined
 
@@ -36,7 +37,9 @@ class BaseConfig(BaseModel):
     run_directory: Path | None = None
     registry_path: Path | None = None
     backend: str = "local"
+    distribution: DistributionConfig = Field(default_factory=DistributionConfig)
     slurm_partition: str | None = None
+    slurm_python_executable: str | None = None
     slurm_time: str | None = None
     slurm_account: str | None = None
     sbatch_options: list[str] = Field(default_factory=list)
@@ -145,7 +148,9 @@ class BaseConfig(BaseModel):
                     else "<REQUIRED>"
                 )
             else:
-                if isinstance(value, Path):
+                if isinstance(value, BaseModel):
+                    example[name] = value.model_dump(mode="json")
+                elif isinstance(value, Path):
                     example[name] = str(value)
                 else:
                     example[name] = value

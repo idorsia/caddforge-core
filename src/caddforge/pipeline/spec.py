@@ -5,8 +5,23 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, create_model
+from copy import deepcopy
+from caddforge.config import BaseConfig
 import yaml
+
+
+CoordinatorCompute = create_model("CoordinatorCompute", __config__=ConfigDict(extra="forbid"),
+    **{name: (field.annotation, deepcopy(field)) for name, field in BaseConfig.model_fields.items()
+       if name.startswith("slurm_") or name == "sbatch_options"})
+
+
+class OrchestrationConfig(BaseModel):
+    """Independent coordinator compute policy; scientific stages retain theirs."""
+
+    model_config = ConfigDict(extra="forbid")
+    backend: Literal["auto", "local", "slurm"] = "auto"
+    compute: CoordinatorCompute = Field(default_factory=CoordinatorCompute)
 
 
 class ScatterSpec(BaseModel):
@@ -18,11 +33,16 @@ class ScatterSpec(BaseModel):
     chunks: int | None = Field(default=None, ge=1)
     chunk_size: int | None = Field(default=None, ge=1)
     strategy: Literal["auto", "sdf", "csv", "tsv", "lines"] = "auto"
+    submission: Literal["auto", "individual", "array"] | None = None
+    max_concurrent: int | None = Field(default=None, ge=1)
+    array_task_limit: int = Field(default=1000, ge=1)
 
     @model_validator(mode="after")
     def _validate_chunking(self) -> "ScatterSpec":
         if (self.chunks is None) == (self.chunk_size is None):
             raise ValueError("Exactly one of scatter.chunks or scatter.chunk_size is required.")
+        if self.submission is not None and self.strategy != "auto":
+            raise ValueError("Distributed scatter uses the tool's declared parser; leave strategy as auto")
         return self
 
 
@@ -66,6 +86,7 @@ class PipelineSpec(BaseModel):
 
     version: int = 1
     name: str = "pipeline"
+    orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     defaults: PipelineDefaults = Field(default_factory=PipelineDefaults)
     stages: list[PipelineStageSpec]
 

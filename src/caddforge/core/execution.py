@@ -157,6 +157,8 @@ def prepare_workflow_job(
     metadata["backend"] = backend_name
     metadata["submission_cwd"] = str(Path(submission_cwd or Path.cwd()).resolve())
     metadata["export_results"] = bool(getattr(cfg, "export_results", False))
+    if cfg.distribution.enabled:
+        metadata["distribution_requested"] = True
     from .reporting import reporting_settings
     metadata["reporting"] = reporting_settings(cfg)
     resolved_job_name = job_name or getattr(cfg, "job_name", None)
@@ -347,11 +349,20 @@ def submit_workflow(
     emit: EmitFn | None = None,
     prepared_job_callback: Callable[[Job], None] | None = None,
     input_ports: tuple[InputPort, ...] = (),
+    defer_submission: bool = False,
 ) -> Job:
     """Prepare a workflow job and submit it through the selected backend."""
     if registry_path is not None:
         cfg.registry_path = Path(registry_path).expanduser().resolve()
     normalize_registry_path(cfg)
+    normalize = getattr(workflow, "normalize_submission", None)
+    if callable(normalize):
+        normalize(submission_cwd=submission_cwd, backend_options=backend_options)
+        backend_name = cfg.backend
+        backend_options = None  # Pipeline options describe science, not its coordinator.
+    if cfg.distribution.enabled:
+        from .distribution import resolve_contract
+        resolve_contract(workflow, cfg)
     job = prepare_workflow_job(
         workflow,
         cfg,
@@ -372,6 +383,10 @@ def submit_workflow(
             persist_preparation_failure(job, error, registry_path=cfg.registry_path)
             raise JobPreparationError(job, error) from error
 
+    if defer_submission and cfg.backend == "slurm" and cfg.distribution.enabled:
+        from .submission_operation import defer_distribution
+        return defer_distribution(workflow, cfg, job, backend_options=backend_options,
+                                  submission_cwd=submission_cwd, input_ports=input_ports)
     return submit_prepared_workflow_job(
         workflow,
         cfg,
@@ -425,6 +440,19 @@ def submit_prepared_workflow_job(
     """Persist and submit an already prepared job through the selected backend."""
     _resolve_submission_paths(workflow, cfg, submission_cwd)
     prepare_callable_job(job, cfg, backend_name=backend_name, submission_cwd=submission_cwd)
+
+    if cfg.distribution.enabled:
+        from .distribution import coordinator, submit_distribution
+        if job.metadata.get("distribution_stage") or backend_name == "slurm":
+            job.metadata["distribution_stage"] = True
+            job.backend = backend_name
+            return submit_distribution(workflow, cfg, job, backend_options=backend_options,
+                                       local_async=local_async, emit=emit)
+        workflow, cfg = coordinator(workflow, cfg, job)
+        cfg.backend_options = backend_options
+        backend_name = "local"
+        input_ports = ()
+        prepare_callable_job(job, cfg, backend_name=backend_name, submission_cwd=submission_cwd)
 
     if emit is not None:
         emit(f"Job created: {job.id} (run dir: {job.run_directory})")

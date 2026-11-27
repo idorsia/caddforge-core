@@ -81,7 +81,13 @@ def run_payload(payload_path: Path) -> None:
         if not read_state(job):
             begin_attempt(job)
         if job.backend == "slurm" and "SLURM_JOB_ID" in os.environ:
-            save_handle(job, slurm_job_id=os.environ["SLURM_JOB_ID"])
+            array_id = os.environ.get("SLURM_ARRAY_JOB_ID")
+            task_id = os.environ.get("SLURM_ARRAY_TASK_ID")
+            if array_id is not None and task_id is not None:
+                save_handle(job, slurm_job_id=f"{array_id}_{task_id}",
+                            slurm_array_job_id=array_id, slurm_array_task_id=int(task_id))
+            else:
+                save_handle(job, slurm_job_id=os.environ["SLURM_JOB_ID"])
             context = allocated_runtime_context(job)
         else:
             save_handle(

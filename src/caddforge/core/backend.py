@@ -64,6 +64,13 @@ class Backend(ABC):
             raise NotImplementedError(f"{type(self).__name__} does not support queued dependencies")
         return self.submit(job, run_callable)
 
+    def submit_bulk(
+        self, entries: list[tuple[Job, Callable[[Job], Result]]], *,
+        max_concurrent: int | None = None, task_limit: int = 1000,
+    ) -> dict[str, JobHandle]:
+        """Submit independent work; backends may optimize its transport."""
+        return {job.id: self.submit(job, run) for job, run in entries}
+
     def restore_handle(self, job: Job) -> JobHandle | None:
         """Restore an execution handle from durable job evidence."""
         raise NotImplementedError(f"{type(self).__name__} cannot restore execution handles")

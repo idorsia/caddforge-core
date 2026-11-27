@@ -515,7 +515,7 @@ class TestSplitPath:
 
 import gzip  # noqa: E402
 
-import caddforge.pipeline.executor as executor_module  # noqa: E402
+import caddforge.core.partitioning as executor_module  # noqa: E402
 from caddforge.core.compression import is_gzip_file, smart_open  # noqa: E402
 from caddforge.pipeline.executor import _merge_delimited as _merge_delim  # noqa: E402
 

@@ -91,8 +91,12 @@ def test_duplicate_extension_names_are_all_skipped(monkeypatch, caplog) -> None:
 def test_broken_extensions_do_not_break_core_help(monkeypatch, caplog, fault: str) -> None:
     app = application()
 
-    def unsupported(value: dict[str, str]) -> None:
+    def unsupported(value: str) -> None:
         pass
+
+    # Signature support expands in Typer; malformed inspect metadata is invalid
+    # independently of which argument annotations a release can convert.
+    unsupported.__signature__ = "invalid"
 
     point = entry("docs", object() if fault == "not_callable" else unsupported)
     if fault == "import":

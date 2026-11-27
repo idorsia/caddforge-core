@@ -247,6 +247,14 @@ def test_slurm_stage_compute_is_preserved_and_failure_blocks_downstream(
         return child
 
     monkeypatch.setattr(pipeline, "submit_workflow", fake_submit)
+    # The coordinator is now scheduled too; run this synthetic allocation inline.
+    def scheduled(backend, parent, run):
+        from caddforge.core.lifecycle import execute_job
+        from caddforge.core.runtime_context import local_runtime_context
+        from caddforge.core.backends.slurm import SlurmJobHandle
+        execute_job(parent, run, local_runtime_context(parent), registry_path=cfg.registry_path)
+        return SlurmJobHandle(parent.id, "100")
+    monkeypatch.setattr("caddforge.core.backends.slurm.SlurmBackend.submit", scheduled)
     job = workflow.submit(local_async=False)
     assert calls == ([(1, ["--mem=2G"])] if failed else [(1, ["--mem=2G"]), (8, ["--gres=gpu:1"])])
     assert load_result_for_job(job).status == (JobStatus.FAILED if failed else JobStatus.COMPLETED)

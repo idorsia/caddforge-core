@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Iterator
+from typing import Any, Literal, Iterator, Callable, Iterable
 
 
 class ArtifactKind(str, Enum):
@@ -136,6 +136,14 @@ class SplitContract:
         default_factory=dict
     )
     item_path_field: str | None = None
+    # Scientific adapters are optional and never participate in legacy scatter.
+    # prepare(config, directory, options) yields validated chunk configs.
+    # collect(parent, config, children) returns a canonical aggregate Result.
+    prepare: Callable[[Any, Path, Any], Iterable[Any]] | None = None
+    collect: Callable[[Any, Any, list[Any]], Any] | None = None
+    verify: Callable[[Any, Any, Any], None] | None = None
+    retains_inputs: bool = False
+    legacy_scatter: bool = True
 
 
 def iter_manifest_paths(path: Path, column: str) -> Iterator[Path]:

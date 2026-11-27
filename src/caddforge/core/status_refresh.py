@@ -38,6 +38,8 @@ def refresh_job_status(
         Job: Updated job object.
     """
     # Handle parent jobs that orchestrate children (e.g., repeat_parent).
+    from .execution_family import reconcile_family
+    reconcile_family(job, registry_path)
     metadata = job.metadata or {}
     from .execution_state import read_state
 
@@ -105,6 +107,8 @@ def _refresh_attempt_job(job: Job, *, registry_path: Path | None) -> None:
         job.metadata.update(local.metadata)
     restore_handle(job)
     state = read_state(job)
+    if job.metadata.get("slurm_job_id") and job.metadata.get("submission_phase") == "preparing":
+        job.metadata["submission_phase"] = "submitted"
     result = load_result_for_job(job)
     if result is not None:
         job.status = result.status

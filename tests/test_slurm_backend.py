@@ -92,7 +92,7 @@ def test_slurm_submit_writes_payload_and_records_registry(monkeypatch, tmp_path:
 
     monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}")
 
-    def fake_run(cmd, capture_output=False, text=False):
+    def fake_run(cmd, capture_output=False, text=False, **kwargs):
         """Simulate sbatch submission behavior."""
         if "sbatch" in cmd[0]:
             return subprocess.CompletedProcess(cmd, 0, stdout="45678\n", stderr="")
@@ -139,7 +139,7 @@ def test_slurm_query_status_maps_states(monkeypatch, tmp_path: Path) -> None:
     backend = SlurmBackend(runs_root=tmp_path)
     handle = SlurmJobHandle("job123", "45678")
 
-    def fake_run(cmd, capture_output=False, text=False):
+    def fake_run(cmd, capture_output=False, text=False, **kwargs):
         """Simulate sacct returning a completed state."""
         if "sacct" in cmd[0]:
             return subprocess.CompletedProcess(cmd, 0, stdout="COMPLETED\n", stderr="")
@@ -167,7 +167,7 @@ def test_slurm_script_includes_custom_resources(monkeypatch, tmp_path: Path) -> 
 
     monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}")
 
-    def fake_run(cmd, capture_output=False, text=False):
+    def fake_run(cmd, capture_output=False, text=False, **kwargs):
         if "sbatch" in cmd[0]:
             return subprocess.CompletedProcess(cmd, 0, stdout="45679\n", stderr="")
         raise AssertionError(f"Unexpected command {cmd}")
@@ -204,7 +204,7 @@ def test_slurm_submit_tolerates_unsupported_chmod(monkeypatch, tmp_path: Path) -
 
     monkeypatch.setattr(Path, "chmod", fake_chmod)
 
-    def fake_run(cmd, capture_output=False, text=False):
+    def fake_run(cmd, capture_output=False, text=False, **kwargs):
         if "sbatch" in cmd[0]:
             return subprocess.CompletedProcess(cmd, 0, stdout="45681\n", stderr="")
         raise AssertionError(f"Unexpected command {cmd}")
@@ -239,7 +239,7 @@ def test_slurm_submit_shell_commands_does_not_require_python_payload(
 
     monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}")
 
-    def fake_run(cmd, capture_output=False, text=False):
+    def fake_run(cmd, capture_output=False, text=False, **kwargs):
         if "sbatch" in cmd[0]:
             return subprocess.CompletedProcess(cmd, 0, stdout="45680\n", stderr="")
         raise AssertionError(f"Unexpected command {cmd}")

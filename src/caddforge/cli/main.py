@@ -1129,7 +1129,7 @@ def list_jobs_cli(
 @pipeline_app.command(name="run")
 def pipeline_run(
     config: Path = typer.Option(..., "--config", "-c", help="Pipeline YAML/JSON spec path."),
-    detach: bool = typer.Option(False, "--detach", help="Submit an unscattered tool chain to a durable local coordinator."),
+    detach: bool = typer.Option(False, "--detach", help="Return after the durable pipeline coordinator is submitted."),
     slurm_partition: Optional[str] = typer.Option(None, help="Slurm partition for sbatch."),
     slurm_time: Optional[str] = typer.Option(None, help="Slurm time limit, e.g. 01:00:00."),
     slurm_account: Optional[str] = typer.Option(None, help="Slurm account for billing."),

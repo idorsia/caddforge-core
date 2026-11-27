@@ -76,14 +76,6 @@ class PipelineRunConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_chain(self) -> PipelineRunConfig:
-        if self.backend != "local":
-            raise ValueError(
-                "The orchestration coordinator runs locally; choose compute in stage configs"
-            )
-        if any(s.type or s.scatter for s in self.pipeline.stages):
-            raise ValueError(
-                "Durable tool chains accept unscattered tool stages; use PipelineExecutor for built-ins/scatter"
-            )
         if self.primary_stage and self.primary_stage not in {s.id for s in self.pipeline.stages}:
             raise ValueError("Unknown primary stage")
         return self
@@ -124,11 +116,126 @@ class DurablePipelineExecutor(PipelineExecutor):
             },
         )
 
+    def _run_builtin(self, stage: PipelineStageSpec) -> None:
+        """Journal generic stages so recovery never depends on a local monitor."""
+        from caddforge.core.artifacts import ArtifactRef
+        from caddforge.core.lifecycle import persist_result
+        record = self.ledger.get(stage.id, {})
+        if record.get("builtin"):
+            for path, expected in record["bound_sha256"].items():
+                if file_sha256(Path(path)) != expected:
+                    raise ValueError("Committed builtin output changed")
+            for key, value in record["artifacts"].items():
+                self.artifacts[f"{stage.id}.{key}"] = ArtifactRef.from_dict(value)
+            child = get_job(record["job_id"], registry_path=self.registry)
+            if child is None:
+                raise ValueError("Builtin execution declaration is unavailable")
+            self.stage_jobs[stage.id] = [child]
+            return
+        context = getattr(self, "runtime_context", None)
+        if context is not None and context.allocated_runtime:
+            from dataclasses import replace
+            from caddforge.core.execution_family import CURRENT
+            from caddforge.core.artifact_sync import publish_closed_tree
+            import csv
+            original = self.pipeline_job
+            scratch = context.scratch_subdir("pipeline-builtins")
+            source = scratch / "stages" / stage.id
+            target = self.root / "stages" / stage.id
+            def remap(value):
+                if isinstance(value, Path):
+                    return target / value.relative_to(source) if value.is_relative_to(source) else value
+                if isinstance(value, str) and value.startswith(str(source) + "/"):
+                    return str(target) + value[len(str(source)):]
+                if isinstance(value, dict):
+                    return {key: remap(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [remap(item) for item in value]
+                return value
+            self.pipeline_job = replace(original, run_directory=scratch)
+            token = CURRENT.set(None)
+            try:
+                super()._run_builtin(stage)
+                for path in (source / "results").rglob("*"):
+                    if path.suffix == ".csv":
+                        temporary = path.with_suffix(".publishing")
+                        with path.open(newline="") as inp, temporary.open("w", newline="") as out:
+                            reader = csv.reader(inp); writer = csv.writer(out)
+                            for row in reader:
+                                writer.writerow([remap(value) for value in row])
+                        temporary.replace(path)
+                    elif path.suffix == ".json":
+                        if path.stat().st_size > 16 * 1024 * 1024:
+                            raise ValueError("Builtin JSON publication exceeds budget")
+                        atomic_write_json(path, remap(json.loads(path.read_text())))
+                if not publish_closed_tree(source / "results", target / "results").complete:
+                    raise OSError("Builtin publication remains incomplete")
+            except BaseException:
+                context.retain_scratch("Pipeline builtin publication did not complete")
+                raise
+            finally:
+                CURRENT.reset(token)
+                self.pipeline_job = original
+            for key, artifact in list(self.artifacts.items()):
+                if key.startswith(stage.id + "."):
+                    self.artifacts[key] = replace(artifact, path=remap(artifact.path),
+                        paths=remap(artifact.paths), metadata=remap(artifact.metadata))
+            child = self.stage_jobs[stage.id][0]
+            child.run_directory = target
+            child.save_metadata(target / "metadata.json")
+            record_job(child, registry_path=self.registry)
+        else:
+            super()._run_builtin(stage)
+        child = self.stage_jobs[stage.id][0]
+        artifacts = {key.split(".", 1)[1]: value for key, value in self.artifacts.items() if key.startswith(stage.id + ".")}
+        paths = {str(path): file_sha256(path) for artifact in artifacts.values()
+                 for path in [artifact.path, *artifact.paths] if path and path.is_file()}
+        persist_result(child, Result(child.id, child.tool_name, JobStatus.COMPLETED,
+                       paths={key: value.path for key, value in artifacts.items() if value.path}), registry_path=self.registry)
+        self.ledger[stage.id] = {"builtin": True, "job_id": child.id, "phase": "completed",
+            "artifacts": {key: value.to_dict() for key, value in artifacts.items()},
+            "bound_sha256": paths, "bound_versions": {path: _version(Path(path)) for path in paths}}
+        self._save_manifest()
+
+    def _submit_scatter_shard(self, stage, index, workflow, cfg, **kwargs):
+        record = self.ledger.setdefault(stage.id, {"shards": {}})
+        shards = record.setdefault("shards", {})
+        digest = hashlib.sha256(json.dumps(cfg.model_dump(mode="json", exclude={"job_name"}), sort_keys=True).encode()).hexdigest()
+        previous = shards.get(str(index))
+        if previous:
+            if previous["config_hash"] != digest:
+                raise ValueError("Recorded scatter configuration changed")
+            job = get_job(previous["job_id"], registry_path=self.registry)
+            if job is None:
+                raise ExecutionUncertainError("Scatter acknowledgement is unavailable")
+            result = load_result_for_job(job)
+            if result and result.status == JobStatus.COMPLETED:
+                for key, expected in result.extra.get("artifact_sha256", {}).items():
+                    if file_sha256(Path(result.paths[key])) != expected:
+                        raise ValueError("Committed scatter output changed")
+                return job
+            if self.config.resume and job.status in TERMINAL:
+                from caddforge.core.execution import submit_prepared_workflow_job
+                from caddforge.core.execution_state import begin_attempt
+                begin_attempt(job)
+                return submit_prepared_workflow_job(workflow, cfg, job,
+                    backend_name=cfg.backend, local_async=True, backend_options=self.backend_options,
+                    submission_cwd=self.base_dir, input_ports=kwargs.get("input_ports", ()))
+            raise ExecutionUncertainError("Recover the recorded scatter task before resuming its stage")
+        callback = kwargs["prepared_job_callback"]
+        def prepared(job):
+            shards[str(index)] = {"job_id": job.id, "config_hash": digest}
+            callback(job)
+            self._save_manifest()
+        kwargs["prepared_job_callback"] = prepared
+        return submit_workflow(workflow, cfg, **kwargs)
+
     def _annotate_stage_job(
         self, job: Job, stage_id: str, *, shard_index: int | None = None
     ) -> None:
         super()._annotate_stage_job(job, stage_id, shard_index=shard_index)
         job.metadata["parent_job_id"] = self.pipeline_job.id
+        job.metadata["distribution_stage"] = True
         job.metadata["job_name"] = f"{stage_id.title()} · {self.config.pipeline.name}"
         parent = get_job(self.pipeline_job.id, registry_path=self.registry) or self.pipeline_job
         parent.metadata.setdefault("child_job_ids", []).append(job.id)
@@ -182,6 +289,13 @@ class DurablePipelineExecutor(PipelineExecutor):
             tool.config_cls,
         )
         raw.update(registry_path=str(self.registry), export_results=False)
+        if stage.scatter is not None:
+            if raw.get("distribution", {}).get("enabled"):
+                raise ValueError("Specify stage scatter or tool distribution, not both")
+            scatter = stage.scatter
+            raw["distribution"] = dict(enabled=True, by=scatter.by, chunks=scatter.chunks,
+                chunk_size=scatter.chunk_size, submission=scatter.submission,
+                max_concurrent=scatter.max_concurrent, array_task_limit=scatter.array_task_limit)
         raw.pop("run_directory", None)
         for key, value in list(raw.items()):
             if value is not None and _is_path_field(tool.config_cls, key):
@@ -204,9 +318,11 @@ class DurablePipelineExecutor(PipelineExecutor):
         )
         if prior and prior.get("config_hash") != digest:
             raise ValueError("Recorded stage configuration changed; create a new workflow")
-        if prior and prior.get("input_sha256") != input_sha256:
-            raise ValueError("Recorded stage inputs changed; create a new workflow")
         job = get_job(prior.get("job_id", ""), registry_path=self.registry)
+        if prior and prior.get("input_sha256") != input_sha256:
+            if (job is None or not job.metadata.get("distribution_inputs_retained") or
+                any(prior.get("input_sha256", {}).get(path) != value for path, value in input_sha256.items())):
+                raise ValueError("Recorded stage inputs changed; create a new workflow")
         if prior.get("job_id") and job is None:
             raise ExecutionUncertainError(
                 "Recorded stage is missing from the registry; reconcile before recovery"
@@ -225,10 +341,16 @@ class DurablePipelineExecutor(PipelineExecutor):
                 if file_sha256(Path(path)) != expected:
                     raise ValueError("Committed preparation output changed; cannot reuse it")
             result = load_result_for_job(job)
+            if self.config.resume and result is not None and result.status == JobStatus.COMPLETED and cfg.distribution.enabled:
+                from caddforge.core.distribution import resolve_contract
+                _, contract = resolve_contract(None, cfg, tool=tool)
+                if contract.verify is None:
+                    raise ValueError("Tool must declare verification before distributed results can be reused")
+                contract.verify(job, cfg, result)
             if result is None or result.status != JobStatus.COMPLETED:
                 current = refresh_job_status(job, registry_path=self.registry)
                 if current.status in TERMINAL:
-                    if getattr(tool.plugin, "resume_spec", None) is not None:
+                    if (getattr(tool.plugin, "resume_spec", None) is not None or (Path(current.run_directory) / "distribution-plan.json").is_file()):
                         review = plan_job_resume(
                             current,
                             registry_path=self.registry,
@@ -329,6 +451,29 @@ class PipelineWorkflow:
         if root.exists() and any(root.iterdir()):
             raise FileExistsError("Pipeline requires an empty run directory")
         root.mkdir(parents=True, exist_ok=True)
+        # Retain known declared files before dispatch; future artifact bindings
+        # are resolved from committed upstream outputs by the coordinator.
+        from caddforge.core.filesystem import copy_verified
+        from pydantic import TypeAdapter
+        for stage in self.config.pipeline.stages:
+            if not stage.tool or not isinstance(stage.config, dict):
+                continue
+            tool = get_tool(*stage.tool.split("/", 1))
+            for port in getattr(tool.plugin, "input_ports", ()):
+                field = tool.config_cls.model_fields.get(port.config_field)
+                raw = stage.config.get(port.config_field)
+                if field is None or raw is None:
+                    continue
+                value = TypeAdapter(field.annotation).validate_python(raw)
+                paths = value if isinstance(value, list) else [value]
+                if not all(isinstance(p, Path) for p in paths):
+                    continue
+                retained = []
+                for index, path in enumerate(paths):
+                    target = root / "inputs" / stage.id / port.config_field / str(index) / path.name
+                    copy_verified(path, target)
+                    retained.append(str(target))
+                stage.config[port.config_field] = retained if isinstance(value, list) else retained[0]
         job = Job(
             identifier,
             "run",
@@ -350,10 +495,102 @@ class PipelineWorkflow:
         return job
 
     def submit(self, **kwargs: Any) -> Job:
-        return submit_workflow(self, self.config, backend_name="local", **kwargs)
+        return submit_workflow(self, self.config, backend_name=self.config.backend, **kwargs)
+
+    def normalize_submission(self, *, submission_cwd: Path | None = None,
+                             backend_options: BackendOptions | None = None) -> None:
+        """Freeze stage configs and select the actual coordinator before preparation."""
+        from caddforge.core.execution import resolve_existing_config_paths
+        if backend_options is not None:
+            self.config.backend_options = backend_options
+        executor = PipelineExecutor.__new__(PipelineExecutor)
+        executor.spec = self.config.pipeline
+        executor.base_dir = Path(submission_cwd or Path.cwd()).resolve()
+        scientific = []
+        for stage in self.config.pipeline.stages:
+            raw = executor._load_stage_config_mapping(stage)
+            if stage.tool:
+                raw = executor._apply_defaults(raw)
+                tool = get_tool(*stage.tool.split("/", 1))
+                # Future artifact-bound required inputs are validated when bound.
+                base = BaseConfig.model_validate({k: v for k, v in raw.items() if k in BaseConfig.model_fields})
+                resolve_existing_config_paths(base, base_dir=executor.base_dir)
+                raw.update({k: v for k, v in base.model_dump(mode="json").items() if k in raw})
+                for port in getattr(tool.plugin, "input_ports", ()):
+                    field = tool.config_cls.model_fields.get(port.config_field)
+                    if field and raw.get(port.config_field) is not None:
+                        from pydantic import TypeAdapter
+                        value = TypeAdapter(field.annotation).validate_python(raw[port.config_field])
+                        values = value if isinstance(value, list) else [value]
+                        if all(isinstance(p, Path) for p in values):
+                            resolved = [str((executor.base_dir / p).resolve()) for p in values]
+                            raw[port.config_field] = resolved if isinstance(value, list) else resolved[0]
+                scientific.append(base)
+                import sys
+                if base.backend == "slurm" and not raw.get("slurm_python_executable"):
+                    setup = base.slurm_setup_commands or (
+                        self.config.backend_options.slurm_setup if self.config.backend_options else [])
+                    raw["slurm_python_executable"] = "python" if setup else sys.executable
+            stage.config = raw
+        selected = self.config.pipeline.orchestration.backend
+        backends = {cfg.backend for cfg in scientific}
+        if len(backends) > 1:
+            raise ValueError("Durable pipelines require uniform scientific backends")
+        effective = next(iter(backends), self.config.pipeline.defaults.backend)
+        if selected != "auto":
+            if backends and selected != effective:
+                raise ValueError("Coordinator backend must match scientific stage backends")
+            effective = selected
+        self.config.backend = effective
+        if effective == "slurm":
+            inherited = scientific[0] if scientific else BaseConfig()
+            if self.config.backend_options:
+                opts = self.config.backend_options
+                mapping = {"slurm_setup": "slurm_setup_commands", "slurm_env_pack": "slurm_env_pack_path",
+                           "slurm_wheelhouse": "slurm_wheelhouse_path", "slurm_requirements": "slurm_requirements_path",
+                           "slurm_partition": "slurm_partition", "slurm_account": "slurm_account"}
+                for source, target in mapping.items():
+                    if getattr(opts, source):
+                        setattr(inherited, target, getattr(opts, source))
+            for key in ("slurm_partition", "slurm_account", "slurm_setup_commands", "slurm_env_pack_path", "slurm_wheelhouse_path", "slurm_requirements_path"):
+                setattr(self.config, key, getattr(inherited, key))
+            self.config.slurm_nodes = self.config.slurm_ntasks = self.config.slurm_cpus_per_task = 1
+            overrides = self.config.pipeline.orchestration.compute.model_dump(exclude_unset=True)
+            invalid = set(overrides) - {key for key in BaseConfig.model_fields if key.startswith("slurm_") or key == "sbatch_options"}
+            if invalid:
+                raise ValueError(f"Invalid coordinator compute settings: {sorted(invalid)}")
+            validated = BaseConfig.model_validate({**self.config.model_dump(), **overrides})
+            for key in overrides:
+                setattr(self.config, key, getattr(validated, key))
 
     def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
+        if context is not None and context.allocated_runtime:
+            from caddforge.core.execution_family import execution_family
+            from caddforge.core.runtime_helpers import slurm_cli_availability
+            available, missing = slurm_cli_availability()
+            if not available:
+                raise RuntimeError(f"Cluster orchestration unavailable; missing commands: {missing}")
+            with execution_family(Path(job.run_directory)) as family:
+                family.record(job)
+                return self._run_coordinator(job, context)
+        return self._run_coordinator(job, context)
+
+    def _run_coordinator(self, job: Job, context: RuntimeContext | None = None) -> Result:
         executor = DurablePipelineExecutor(self.config, job)
+        executor.runtime_context = context
+        def pooled_paths(primary, result):
+            if not job.metadata.get("distribution_parent") or result is None:
+                return {}
+            from caddforge.core.filesystem import copy_verified
+            paths = {key: path for key, path in result.paths.items() if key != "result_record"}
+            scientific_root = Path(primary.run_directory) / "results"
+            for key, path in list(paths.items()):
+                path = Path(path)
+                if path.suffix in {".csv", ".json"} and path.is_relative_to(scientific_root):
+                    target = Path(job.run_directory) / "results" / path.relative_to(scientific_root)
+                    copy_verified(path, target)
+                    paths[key] = target
+            return paths
         if self.config.resume:
             with submission_lock(executor.root, lock_name=".pipeline.lock"):
                 (executor.root / "pipeline-cancelled.json").unlink(missing_ok=True)
@@ -363,23 +600,37 @@ class PipelineWorkflow:
                     stage.id,
                     summary=f"Submitting or monitoring {stage.tool}; scientific progress belongs to its registered job",
                 )
-                executor._run_tool(stage)
+                if stage.type:
+                    executor._run_builtin(stage)
+                    for child in executor.stage_jobs[stage.id]:
+                        job.metadata.setdefault("child_job_ids", []).append(child.id)
+                        job.metadata.setdefault("child_run_directories", {})[child.id] = str(child.run_directory)
+                    job.save_metadata(Path(job.run_directory) / "metadata.json")
+                    executor._save_manifest()
+                elif stage.scatter and stage.scatter.submission is None:
+                    PipelineExecutor._run_tool(executor, stage)
+                else:
+                    executor._run_tool(stage)
+            primary = get_job(executor.pipeline_job.metadata.get("primary_job_id", ""), registry_path=self.config.registry_path) if job.metadata.get("distribution_parent") else None
+            pooled = load_result_for_job(primary) if primary else None
             return Result(
                 job.id,
                 job.tool_name,
                 JobStatus.COMPLETED,
-                {"stages_completed": len(executor.stage_jobs)},
-                {"artifact_manifest": executor.root / "artifact_manifest.json"},
+                pooled.metrics if job.metadata.get("distribution_parent") and pooled else {"stages_completed": len(executor.stage_jobs)},
+                {"artifact_manifest": executor.root / "artifact_manifest.json", **pooled_paths(primary, pooled)},
                 {"primary_job_id": executor.pipeline_job.metadata.get("primary_job_id")},
             )
         except Exception as error:
             executor._save_manifest()
+            primary = get_job(executor.pipeline_job.metadata.get("primary_job_id", ""), registry_path=self.config.registry_path) if job.metadata.get("distribution_parent") else None
+            pooled = load_result_for_job(primary) if primary else None
             return Result(
                 job.id,
                 job.tool_name,
                 JobStatus.CANCELLED if isinstance(error, InterruptedError) else JobStatus.FAILED,
-                {"error": str(error)},
-                {"stage_journal": executor.journal},
+                {**(pooled.metrics if job.metadata.get("distribution_parent") and pooled else {}), "error": str(error)},
+                {"stage_journal": executor.journal, **pooled_paths(primary, pooled)},
                 {"primary_job_id": executor.pipeline_job.metadata.get("primary_job_id")},
             )
 
@@ -389,6 +640,15 @@ def inspect_pipeline(job: Job, config: PipelineRunConfig) -> list[ResumeTask]:
     ledger = _record(Path(job.run_directory) / "pipeline-stages.json")
     for stage in config.pipeline.stages:
         record = ledger.get(stage.id)
+        if record and record.get("shards"):
+            for shard in record["shards"].values():
+                child = get_job(shard["job_id"], registry_path=config.registry_path)
+                if child is None:
+                    tasks.append(ResumeTask(job.id, stage.id, "blocked", blockers=("Scatter declaration unavailable",)))
+                else:
+                    result = load_result_for_job(child)
+                    tasks.append(ResumeTask(child.id, stage.id, "reuse verified shard" if result and result.status == JobStatus.COMPLETED else "retry stopped shard"))
+            continue
         if not record:
             tasks.append(ResumeTask(job.id, stage.id, "start unstarted stage"))
             continue
@@ -425,6 +685,8 @@ def inspect_pipeline(job: Job, config: PipelineRunConfig) -> list[ResumeTask]:
                 candidate = Path(path)
                 expected_version = record.get(f"{category}_versions", {}).get(path)
                 if not candidate.is_file():
+                    if category == "input" and child.metadata.get("distribution_inputs_retained"):
+                        continue  # Worker verifies independently retained inputs before any reuse.
                     tasks.append(
                         ResumeTask(
                             child.id,
@@ -460,9 +722,9 @@ def inspect_pipeline(job: Job, config: PipelineRunConfig) -> list[ResumeTask]:
                     ),
                 )
             )
-        elif child.status in TERMINAL and getattr(
+        elif stage.tool and child.status in TERMINAL and (getattr(
             get_tool(*stage.tool.split("/", 1)).plugin, "resume_spec", None
-        ):
+        ) or (Path(child.run_directory) / "distribution-plan.json").is_file()):
             nested = plan_job_resume(
                 child,
                 registry_path=config.registry_path,
@@ -493,8 +755,9 @@ def resume_config(job: Job, config: PipelineRunConfig) -> PipelineRunConfig:
         )
         if (
             child
+            and stage.tool
             and child.status in {JobStatus.FAILED, JobStatus.CANCELLED}
-            and getattr(get_tool(*stage.tool.split("/", 1)).plugin, "resume_spec", None)
+            and (getattr(get_tool(*stage.tool.split("/", 1)).plugin, "resume_spec", None) or (Path(child.run_directory) / "distribution-plan.json").is_file())
         ):
             fingerprints[stage.id] = plan_job_resume(
                 child,
@@ -502,7 +765,9 @@ def resume_config(job: Job, config: PipelineRunConfig) -> PipelineRunConfig:
                 runs_root=Path(job.run_directory),
                 owner_job_id=job.id,
             ).fingerprint
-    return config.model_copy(update={"resume": True, "reviewed_stage_fingerprints": fingerprints})
+    prepared = config.model_copy(deep=True, update={"resume": True, "reviewed_stage_fingerprints": fingerprints})
+    PipelineWorkflow(prepared).normalize_submission(submission_cwd=Path(job.metadata.get("submission_cwd") or Path.cwd()))
+    return prepared
 
 
 class PipelineTool:
