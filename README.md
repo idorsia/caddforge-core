@@ -1009,8 +1009,11 @@ fresh per-job virtualenv from a shared wheelhouse.
 
    The default per-user cache root is
    `$SCRATCH_BASE/caddforge_environments/$USER`, where `SCRATCH_BASE` is the same node-local root
-   selected for Slurm job scratch. Sites with a different layout can provide an absolute
-   compute-node path with `slurm_env_cache_dir`.
+   selected for Slurm job scratch. If another user created the shared `caddforge_environments`
+   parent without write access, jobs fall back to `$SCRATCH_BASE/$USER/caddforge_environments`
+   and, failing that, to a job-private directory; engine packs acquired in workers use the same
+   order. Sites with a different layout can provide an absolute compute-node path with
+   `slurm_env_cache_dir`.
 
 **Option B: wheelhouse + per-job venv**
 1. Build a wheelhouse on a machine with internet access or your internal package index:

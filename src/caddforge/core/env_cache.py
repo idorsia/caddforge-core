@@ -102,7 +102,12 @@ def default_environment_cache_root(scratch_dir: Path | None = None) -> Path:
 
     On allocated workers the backend's scratch directory is job private; its
     parent is the node scratch base, matching the Slurm worker cache location.
-    Without scratch, ``$XDG_CACHE_HOME/caddforge/environments`` is used.
+    The shared ``<base>/caddforge_environments/<user>`` root is preferred. When
+    another user created the shared parent without write access, the user-owned
+    ``<base>/<user>/caddforge_environments`` root is used, and as a last resort a
+    job-private ``<scratch_dir>/caddforge_environments`` directory. The Slurm job
+    script applies the same order. Without scratch,
+    ``$XDG_CACHE_HOME/caddforge/environments`` is used.
 
     Args:
         scratch_dir: Job scratch directory supplied by the runtime context.
@@ -112,7 +117,15 @@ def default_environment_cache_root(scratch_dir: Path | None = None) -> Path:
     """
     user = os.environ.get("USER") or _safe_user()
     if scratch_dir is not None:
-        return Path(scratch_dir).parent / "caddforge_environments" / user
+        base = Path(scratch_dir).parent
+        for candidate in (base / "caddforge_environments" / user, base / user / "caddforge_environments"):
+            if _writable_directory(candidate):
+                return candidate
+        logger.warning(
+            "Node environment cache roots under %s are not writable; using job-private scratch",
+            base,
+        )
+        return Path(scratch_dir) / "caddforge_environments"
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
     return cache_home / "caddforge" / "environments"
 
@@ -213,6 +226,15 @@ def _safe_user() -> str:
         return getpass.getuser()
     except (KeyError, OSError):
         return "unknown"
+
+
+def _writable_directory(path: Path) -> bool:
+    """Create ``path`` if needed and report whether it is a writable directory."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
 
 
 def _flock(handle, mode: int, timeout: float, key: str) -> None:

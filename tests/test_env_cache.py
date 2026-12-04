@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 import tarfile
@@ -132,6 +133,26 @@ def test_cache_key_and_root_match_worker_cache(tmp_path, monkeypatch):
     assert default_environment_cache_root(scratch) == (
         tmp_path / "scratch" / "caddforge_environments" / "tester"
     )
+
+
+def test_default_root_falls_back_when_shared_parent_is_foreign(tmp_path, monkeypatch):
+    monkeypatch.setenv("USER", "tester")
+    base = tmp_path / "scratch"
+    scratch = base / "slurm_tester_42"
+    shared = base / "caddforge_environments"
+    shared.mkdir(parents=True)
+    shared.chmod(0o555)  # created by another user without write access
+    try:
+        if os.access(shared, os.W_OK):
+            pytest.skip("permissions are not enforced for this user")
+        fallback = base / "tester" / "caddforge_environments"
+        assert default_environment_cache_root(scratch) == fallback
+        fallback.chmod(0o555)
+        assert default_environment_cache_root(scratch) == scratch / "caddforge_environments"
+    finally:
+        shared.chmod(0o755)
+        if (base / "tester" / "caddforge_environments").exists():
+            (base / "tester" / "caddforge_environments").chmod(0o755)
 
 
 def test_reviewed_digest_rejects_replaced_pack(tmp_path):

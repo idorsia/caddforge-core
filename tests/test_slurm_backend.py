@@ -266,6 +266,40 @@ def test_slurm_submit_shell_commands_does_not_require_python_payload(
     assert lines[1].startswith("#SBATCH ")
 
 
+def test_default_env_cache_root_falls_back_from_foreign_shared_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared parent created read-only by another user must not fail the job."""
+    from caddforge.core.env_cache import default_environment_cache_root
+
+    pack_path = _write_env_pack(tmp_path)
+    backend = SlurmBackend(env_pack_path=pack_path)
+    job = Job(id="foreign-cache-job", tool_name="dummy", backend="slurm")
+    backend._prepare_env_pack(job)
+    scratch = tmp_path / "scratch"
+    shared = scratch / "caddforge_environments"
+    shared.mkdir(parents=True)
+    shared.chmod(0o555)
+    try:
+        if os.access(shared, os.W_OK):
+            pytest.skip("permissions are not enforced for this user")
+        completed = subprocess.run(
+            ["bash", "-c", _env_setup_script(backend.setup_commands, scratch, "9")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        cache_root = scratch / "test-user" / "caddforge_environments"
+        key = job.metadata["slurm_env_pack"]["cache_key"]
+        assert (cache_root / "environments" / key / ".caddforge_complete").is_file()
+        # Engine packs acquired in the worker resolve the same root.
+        monkeypatch.setenv("USER", "test-user")
+        assert default_environment_cache_root(scratch / "slurm-9") == cache_root
+    finally:
+        shared.chmod(0o755)
+
+
 def test_env_pack_cache_installs_once_and_reuses_without_source(tmp_path: Path) -> None:
     """A cache hit must not copy, hash, or lock the original environment pack."""
     pack_path = _write_env_pack(tmp_path)
