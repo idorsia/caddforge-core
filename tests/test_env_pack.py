@@ -65,6 +65,52 @@ def test_create_env_pack_active_environment_writes_sidecar(tmp_path: Path) -> No
     assert env_pack.read_sha256_sidecar(output) == expected
 
 
+def test_conda_pack_builds_locally_and_publishes_content_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """CIFS destinations reject chmod/utime/copystat; conda-pack must not write there."""
+    import os
+    import shutil
+
+    script = tmp_path / "conda-pack-local"
+    record = tmp_path / "output-arg.txt"
+    script.write_text(
+        "#!/bin/bash\nset -euo pipefail\n"
+        'while [[ $# -gt 0 ]]; do if [[ "$1" == "--output" ]]; then shift; output="$1"; fi; shift; done\n'
+        f'printf "%s" "$output" > "{record}"\n'
+        'printf "content\\n" > "$output"\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    destination = tmp_path / "share"
+    destination.mkdir()
+    staging = tmp_path / "local-tmp"
+    staging.mkdir()
+    monkeypatch.setenv("TMPDIR", str(staging))
+    monkeypatch.setattr("tempfile.tempdir", None)
+
+    def reject(original):
+        def guarded(path, *args, **kwargs):
+            if str(destination) in str(path):
+                raise PermissionError("Operation not permitted")
+            return original(path, *args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(os, "utime", reject(os.utime))
+    monkeypatch.setattr(os, "chmod", reject(os.chmod))
+    monkeypatch.setattr(shutil, "copystat", reject(shutil.copystat))
+    result = env_pack.create_env_pack(
+        destination / "env.tar.gz", conda_pack_executable=str(script), emit=lambda _: None
+    )
+    assert Path(record.read_text()).parent.parent == staging
+    assert (destination / "env.tar.gz").read_bytes() == b"content\n"
+    assert env_pack.read_sha256_sidecar(destination / "env.tar.gz") == result.sha256
+    published = sorted(path.name for path in destination.iterdir() if not path.name.endswith(".caddforge-pack.lock"))
+    assert published == ["env.tar.gz", "env.tar.gz.sha256"]
+    assert not any(staging.iterdir())
+
+
 @pytest.mark.parametrize(
     ("kwargs", "expected_args"),
     [

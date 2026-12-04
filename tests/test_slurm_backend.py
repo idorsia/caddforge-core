@@ -304,6 +304,35 @@ def test_env_pack_cache_installs_once_and_reuses_without_source(tmp_path: Path) 
     assert second.returncode == 0, second.stderr
 
 
+def test_env_pack_drops_variables_of_the_submitting_environment(tmp_path: Path) -> None:
+    """Activation variables such as RDBASE must not point workers at the submit prefix."""
+    pack_path = _write_env_pack(tmp_path)
+    backend = SlurmBackend(env_pack_path=pack_path, env_cache_dir=tmp_path / "node cache")
+    job = Job(id="leak-job", tool_name="dummy", backend="slurm")
+    backend._prepare_env_pack(job)
+    submit = tmp_path / "submit env"
+    script = "\n".join(
+        [
+            _env_setup_script(backend.setup_commands, tmp_path / "scratch", "3"),
+            'printf "%s|%s|%s|%s\\n" "${RDBASE-unset}" "${KEEP-unset}" "$CONDA_PREFIX" "$CADD_FORGE_ENV_ROOT"',
+        ]
+    )
+    environment = {
+        "PATH": os.environ["PATH"],
+        "CONDA_PREFIX": str(submit),
+        "RDBASE": f"{submit}/share/RDKit",
+        "KEEP": "/other/location",
+    }
+    completed = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, env=environment, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    rdbase, keep, prefix, root = completed.stdout.strip().splitlines()[-1].split("|")
+    assert rdbase == "unset"
+    assert keep == "/other/location"
+    assert prefix == root
+
+
 def test_env_pack_digest_is_reused_across_backend_instances(tmp_path: Path) -> None:
     """Scattered submissions in one process should hash an unchanged pack once."""
     pack_path = _write_env_pack(tmp_path, "shared.tar.gz")

@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator, TextIO
 
+from .filesystem import copy_verified
+
 EmitFn = Callable[[str], None]
 FinishProgressFn = Callable[[], None]
 
@@ -162,6 +164,8 @@ def _build_and_publish(
     """Build temporary artifacts and publish them after both are complete."""
     temp_archive = _temporary_path(output_path, suffix=".tar.gz")
     temp_sidecar = _temporary_path(sidecar_path, suffix=".sha256")
+    local_dir = Path(tempfile.mkdtemp(prefix="caddforge-pack-"))
+    local_archive = local_dir / output_path.name
     command = [executable]
     if env_name:
         command.extend(["--name", env_name])
@@ -169,21 +173,27 @@ def _build_and_publish(
         command.extend(["--prefix", str(env_prefix.expanduser().resolve())])
     if ignore_missing_files:
         command.append("--ignore-missing-files")
-    command.extend(["--output", str(temp_archive)])
+    command.extend(["--output", str(local_archive)])
 
     try:
         emit(f"[{_timestamp()}] Starting conda-pack.")
+        # conda-pack chmods temporary files and moves its result with metadata
+        # preservation; CIFS/SMB destinations reject both. Build in a private
+        # local directory under TMPDIR and publish the bytes with a verified copy.
         _run_streaming(
             command,
             emit=emit,
             emit_progress=emit_progress,
             finish_progress=finish_progress,
-            progress_path=temp_archive,
+            progress_path=local_archive,
         )
-        if not temp_archive.is_file():
+        if not local_archive.is_file():
             raise RuntimeError("conda-pack completed without creating the requested archive")
         emit(f"[{_timestamp()}] conda-pack completed; computing SHA-256.")
-        digest = _hash_file_with_progress(temp_archive, emit=emit)
+        digest = _hash_file_with_progress(local_archive, emit=emit)
+        emit(f"[{_timestamp()}] Copying archive to {output_path.parent}.")
+        copy_verified(local_archive, temp_archive)
+        shutil.rmtree(local_dir, ignore_errors=True)
         temp_sidecar.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8")
         emit(f"[{_timestamp()}] Waiting for packaging lock: {lock_path}")
         with lock_path.open("a+", encoding="utf-8") as lock_handle:
@@ -213,6 +223,7 @@ def _build_and_publish(
     finally:
         temp_archive.unlink(missing_ok=True)
         temp_sidecar.unlink(missing_ok=True)
+        shutil.rmtree(local_dir, ignore_errors=True)
 
     elapsed = time.monotonic() - started
     size_bytes = output_path.stat().st_size

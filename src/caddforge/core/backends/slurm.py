@@ -682,9 +682,9 @@ class SlurmBackend(Backend):
     @staticmethod
     def _build_env_cache_key(filename: str, digest: str) -> str:
         """Build a filesystem-safe cache key from an archive name and digest."""
-        safe_name = "".join(char if char.isalnum() or char in ".-_" else "_" for char in filename)
-        safe_name = safe_name.strip("._-") or "environment"
-        return f"{safe_name}--{digest}"
+        from ..env_cache import environment_cache_key
+
+        return environment_cache_key(filename, digest)
 
     def _env_pack_setup_commands(
         self,
@@ -804,11 +804,25 @@ class SlurmBackend(Backend):
         commands.extend(
             [
                 "# Ignore submit-shell package manager activation state for the unpacked env.",
+                "# Variables pointing into the submitting environment (for example RDBASE)",
+                "# would make packed libraries load data from a prefix the worker cannot see.",
+                'CADD_FORGE_SUBMIT_PREFIX="${CONDA_PREFIX:-}"',
+                'if [[ -n "$CADD_FORGE_SUBMIT_PREFIX" && "$CADD_FORGE_SUBMIT_PREFIX" != "$CADD_FORGE_ENV_ROOT" ]]; then',
+                "  for name in $(compgen -e); do",
+                '    [[ "$name" == PATH || "$name" == CADD_FORGE_* ]] && continue',
+                '    value="${!name-}"',
+                '    if [[ "$value" == "$CADD_FORGE_SUBMIT_PREFIX" || "$value" == "$CADD_FORGE_SUBMIT_PREFIX"/* ]]; then',
+                '      unset "$name"',
+                "    fi",
+                "  done",
+                "fi",
+                "unset CADD_FORGE_SUBMIT_PREFIX",
                 "unset CONDA_EXE",
                 "unset MAMBA_EXE",
                 "unset PIXI_EXE PIXI_IN_SHELL PIXI_PROJECT_MANIFEST",
                 "export CONDA_SHLVL=0",
                 "export CADD_FORGE_ENV_ROOT",
+                'export CONDA_PREFIX="$CADD_FORGE_ENV_ROOT"',
                 'export PATH="$CADD_FORGE_ENV_ROOT/bin:$PATH"',
             ]
         )
