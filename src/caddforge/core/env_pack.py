@@ -92,13 +92,20 @@ def create_env_pack(
     env_prefix: Path | None = None,
     force: bool = False,
     ignore_missing_files: bool = False,
+    threads: int = 1,
     conda_pack_executable: str = "conda-pack",
     emit: EmitFn = print,
     emit_progress: EmitFn | None = None,
     finish_progress: FinishProgressFn | None = None,
 ) -> EnvPackResult:
-    """Create and publish a conda-pack archive and SHA-256 sidecar."""
+    """Create and publish a conda-pack archive and SHA-256 sidecar.
+
+    ``threads`` is forwarded to conda-pack's ``--n-threads`` for parallel
+    compression; the default keeps conda-pack's single-threaded behaviour.
+    """
     started = time.monotonic()
+    if threads < 1:
+        raise ValueError("--threads must be at least 1")
     output_path = output_path.expanduser().resolve()
     if not output_path.name.endswith(".tar.gz"):
         raise ValueError("--output must end in .tar.gz")
@@ -139,6 +146,7 @@ def create_env_pack(
         env_name=env_name,
         env_prefix=env_prefix,
         ignore_missing_files=ignore_missing_files,
+        threads=threads,
         emit=emit,
         emit_progress=emit_progress,
         finish_progress=finish_progress,
@@ -156,6 +164,7 @@ def _build_and_publish(
     env_name: str | None,
     env_prefix: Path | None,
     ignore_missing_files: bool,
+    threads: int,
     emit: EmitFn,
     emit_progress: EmitFn | None,
     finish_progress: FinishProgressFn | None,
@@ -173,6 +182,8 @@ def _build_and_publish(
         command.extend(["--prefix", str(env_prefix.expanduser().resolve())])
     if ignore_missing_files:
         command.append("--ignore-missing-files")
+    if threads != 1:
+        command.extend(["--n-threads", str(threads)])
     command.extend(["--output", str(local_archive)])
 
     try:

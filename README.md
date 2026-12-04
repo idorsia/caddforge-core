@@ -1049,6 +1049,8 @@ fresh per-job virtualenv from a shared wheelhouse.
 - `pack-env --ignore-missing-files` passes the corresponding option to `conda-pack`. Use it only for
   intentionally modified environments: files recorded in Conda package metadata but missing from
   the source environment are omitted, so the resulting archive may be incomplete.
+- `pack-env --threads N` (`-j N`) forwards `--n-threads N` to `conda-pack` for parallel gzip
+  compression of large environments. The default of 1 keeps conda-pack's single-threaded output.
 - The packaging lock is a separate hidden advisory file next to the archive. It never locks or
   modifies the source archive itself. Direct external archive replacement bypasses sidecar
   coordination and is therefore unsupported for managed packs.

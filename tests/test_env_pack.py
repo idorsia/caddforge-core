@@ -164,6 +164,30 @@ def test_create_env_pack_forwards_ignore_missing_files(
     assert ("--ignore-missing-files" in arguments) is ignore_missing_files
 
 
+@pytest.mark.parametrize("threads", [1, 8])
+def test_create_env_pack_forwards_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threads: int
+) -> None:
+    executable = _fake_conda_pack(tmp_path)
+    args_path = tmp_path / "args.txt"
+    monkeypatch.setenv("CADD_FORGE_TEST_ARGS", str(args_path))
+
+    env_pack.create_env_pack(
+        tmp_path / "threads.tar.gz",
+        threads=threads,
+        conda_pack_executable=str(executable),
+        emit=lambda _message: None,
+    )
+
+    arguments = args_path.read_text().splitlines()
+    if threads == 1:
+        assert "--n-threads" not in arguments
+    else:
+        assert arguments[arguments.index("--n-threads") + 1] == "8"
+    with pytest.raises(ValueError, match="threads"):
+        env_pack.create_env_pack(tmp_path / "bad.tar.gz", threads=0, emit=lambda _m: None)
+
+
 def test_create_env_pack_requires_force_and_replaces_pair(tmp_path: Path) -> None:
     executable = _fake_conda_pack(tmp_path)
     output = tmp_path / "replace.tar.gz"
@@ -335,10 +359,12 @@ def test_pack_env_cli_delegates_and_reports_errors(tmp_path: Path, monkeypatch) 
         prefix=None,
         force=True,
         ignore_missing_files=True,
+        threads=4,
     )
     assert captured["env_name"] == "dev"
     assert captured["force"] is True
     assert captured["ignore_missing_files"] is True
+    assert captured["threads"] == 4
     assert callable(captured["emit_progress"])
     assert callable(captured["finish_progress"])
 
@@ -353,6 +379,7 @@ def test_pack_env_cli_delegates_and_reports_errors(tmp_path: Path, monkeypatch) 
             prefix=None,
             force=False,
             ignore_missing_files=False,
+            threads=1,
         )
     assert getattr(exc_info.value, "exit_code", None) == 1
 
