@@ -383,10 +383,14 @@ def submit_workflow(
             persist_preparation_failure(job, error, registry_path=cfg.registry_path)
             raise JobPreparationError(job, error) from error
 
-    if defer_submission and cfg.backend == "slurm" and cfg.distribution.enabled:
-        from .submission_operation import defer_distribution
-        return defer_distribution(workflow, cfg, job, backend_options=backend_options,
-                                  submission_cwd=submission_cwd, input_ports=input_ports)
+    if defer_submission and cfg.backend == "slurm" and (
+        cfg.distribution.enabled or getattr(workflow, "defer_slurm_submission", False)
+    ):
+        from .submission_operation import defer_workflow_submission
+        return defer_workflow_submission(
+            workflow, cfg, job, backend_options=backend_options,
+            submission_cwd=submission_cwd, input_ports=input_ports,
+        )
     return submit_prepared_workflow_job(
         workflow,
         cfg,

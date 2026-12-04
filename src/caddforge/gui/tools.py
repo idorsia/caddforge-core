@@ -152,6 +152,14 @@ class GuiSettingsSpec:
 
 
 @dataclass(frozen=True)
+class GuiSetupWarning:
+    """An informational warning shown throughout the tool's setup."""
+
+    title: str
+    message: str
+
+
+@dataclass(frozen=True)
 class GuiToolSpec:
     """Expose one installed section/tool through the common workbench.
 
@@ -181,6 +189,7 @@ class GuiToolSpec:
     preparations: tuple[GuiPreparationSpec, ...] = ()
     catalog_visible: bool = True
     settings: tuple[GuiSettingsSpec, ...] = ()
+    setup_warnings: Callable[[], tuple[GuiSetupWarning, ...]] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Reject ambiguous identifiers and incompatible metadata early."""

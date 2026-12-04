@@ -16,6 +16,7 @@ from .tools import (
     GuiResultColumn,
     GuiResultView,
     GuiSettingsSpec,
+    GuiSetupWarning,
     GuiToolSpec,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "GuiResultActionSpec",
     "GuiResultColumn",
     "GuiResultView",
+    "GuiSetupWarning",
     "GuiToolSpec",
     "discover_gui_extensions",
 ]
