@@ -52,6 +52,9 @@ def pack_env(
         "--ignore-missing-files",
         help="Skip checks for missing files recorded in Conda package metadata.",
     ),
+    threads: int = typer.Option(
+        1, "--threads", "-j", help="Compression threads passed to conda-pack (at least 1)."
+    ),
 ) -> None:
     """Create a conda-pack archive and its managed SHA-256 sidecar."""
     progress_width = 0
@@ -73,6 +76,7 @@ def pack_env(
             env_prefix=prefix,
             force=force,
             ignore_missing_files=ignore_missing_files,
+            threads=threads,
             emit=typer.echo,
             emit_progress=emit_progress,
             finish_progress=finish_progress,

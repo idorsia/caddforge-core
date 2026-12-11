@@ -682,9 +682,9 @@ class SlurmBackend(Backend):
     @staticmethod
     def _build_env_cache_key(filename: str, digest: str) -> str:
         """Build a filesystem-safe cache key from an archive name and digest."""
-        safe_name = "".join(char if char.isalnum() or char in ".-_" else "_" for char in filename)
-        safe_name = safe_name.strip("._-") or "environment"
-        return f"{safe_name}--{digest}"
+        from ..env_cache import environment_cache_key
+
+        return environment_cache_key(filename, digest)
 
     def _env_pack_setup_commands(
         self,
@@ -712,16 +712,38 @@ class SlurmBackend(Backend):
             )
         else:
             if self.env_cache_dir is None:
-                cache_root = (
-                    'ENV_CACHE_ROOT="$SCRATCH_BASE/caddforge_environments/${USER:-unknown}"'
-                )
+                # The shared parent may be owned by the first user who created it
+                # without group/other write access. Fall back to a user-owned root,
+                # then to job-private scratch, matching default_environment_cache_root.
+                cache_root_lines = [
+                    'ENV_CACHE_ROOT=""',
+                    (
+                        'for candidate in "$SCRATCH_BASE/caddforge_environments/${USER:-unknown}" '
+                        '"$SCRATCH_BASE/${USER:-unknown}/caddforge_environments"; do'
+                    ),
+                    (
+                        '  if mkdir -p "$candidate" 2>/dev/null && '
+                        '[[ -w "$candidate" && -x "$candidate" ]]; then'
+                    ),
+                    '    ENV_CACHE_ROOT="$candidate"',
+                    "    break",
+                    "  fi",
+                    "done",
+                    'if [[ -z "$ENV_CACHE_ROOT" ]]; then',
+                    '  ENV_CACHE_ROOT="$SLURM_TMPDIR/caddforge_environments"',
+                    (
+                        '  echo "Node environment cache roots under $SCRATCH_BASE are not '
+                        'writable; using job-private $ENV_CACHE_ROOT" >&2'
+                    ),
+                    "fi",
+                ]
             else:
-                cache_root = f"ENV_CACHE_ROOT={shlex.quote(str(self.env_cache_dir))}"
+                cache_root_lines = [f"ENV_CACHE_ROOT={shlex.quote(str(self.env_cache_dir))}"]
             max_age_minutes = _ENV_CACHE_MAX_AGE_DAYS * 24 * 60
             timeout = _ENV_CACHE_LOCK_TIMEOUT_SECONDS
             commands.extend(
                 [
-                    cache_root,
+                    *cache_root_lines,
                     'ENV_CACHE_ENVS="$ENV_CACHE_ROOT/environments"',
                     'ENV_CACHE_LOCKS="$ENV_CACHE_ROOT/locks"',
                     'ENV_CACHE_STAGING="$ENV_CACHE_ROOT/staging"',
@@ -804,11 +826,25 @@ class SlurmBackend(Backend):
         commands.extend(
             [
                 "# Ignore submit-shell package manager activation state for the unpacked env.",
+                "# Variables pointing into the submitting environment (for example RDBASE)",
+                "# would make packed libraries load data from a prefix the worker cannot see.",
+                'CADD_FORGE_SUBMIT_PREFIX="${CONDA_PREFIX:-}"',
+                'if [[ -n "$CADD_FORGE_SUBMIT_PREFIX" && "$CADD_FORGE_SUBMIT_PREFIX" != "$CADD_FORGE_ENV_ROOT" ]]; then',
+                "  for name in $(compgen -e); do",
+                '    [[ "$name" == PATH || "$name" == CADD_FORGE_* ]] && continue',
+                '    value="${!name-}"',
+                '    if [[ "$value" == "$CADD_FORGE_SUBMIT_PREFIX" || "$value" == "$CADD_FORGE_SUBMIT_PREFIX"/* ]]; then',
+                '      unset "$name"',
+                "    fi",
+                "  done",
+                "fi",
+                "unset CADD_FORGE_SUBMIT_PREFIX",
                 "unset CONDA_EXE",
                 "unset MAMBA_EXE",
                 "unset PIXI_EXE PIXI_IN_SHELL PIXI_PROJECT_MANIFEST",
                 "export CONDA_SHLVL=0",
                 "export CADD_FORGE_ENV_ROOT",
+                'export CONDA_PREFIX="$CADD_FORGE_ENV_ROOT"',
                 'export PATH="$CADD_FORGE_ENV_ROOT/bin:$PATH"',
             ]
         )

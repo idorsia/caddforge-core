@@ -1,6 +1,6 @@
 # CADDForge Core
 
-Version **0.26.1**, selected for toolbox bundle **0.27.0**.
+Release candidate **0.27.0**. Toolbox bundle **0.29.0** pins Core **0.26.1**.
 
 CADDForge Core provides the **shared abstractions, config models, and CLI** that all CADDForge
 plugin tools build on. It is intentionally lightweight and backend-agnostic so that tool-specific
@@ -1009,8 +1009,11 @@ fresh per-job virtualenv from a shared wheelhouse.
 
    The default per-user cache root is
    `$SCRATCH_BASE/caddforge_environments/$USER`, where `SCRATCH_BASE` is the same node-local root
-   selected for Slurm job scratch. Sites with a different layout can provide an absolute
-   compute-node path with `slurm_env_cache_dir`.
+   selected for Slurm job scratch. If another user created the shared `caddforge_environments`
+   parent without write access, jobs fall back to `$SCRATCH_BASE/$USER/caddforge_environments`
+   and, failing that, to a job-private directory; engine packs acquired in workers use the same
+   order. Sites with a different layout can provide an absolute compute-node path with
+   `slurm_env_cache_dir`.
 
 **Option B: wheelhouse + per-job venv**
 1. Build a wheelhouse on a machine with internet access or your internal package index:
@@ -1046,6 +1049,8 @@ fresh per-job virtualenv from a shared wheelhouse.
 - `pack-env --ignore-missing-files` passes the corresponding option to `conda-pack`. Use it only for
   intentionally modified environments: files recorded in Conda package metadata but missing from
   the source environment are omitted, so the resulting archive may be incomplete.
+- `pack-env --threads N` (`-j N`) forwards `--n-threads N` to `conda-pack` for parallel gzip
+  compression of large environments. The default of 1 keeps conda-pack's single-threaded output.
 - The packaging lock is a separate hidden advisory file next to the archive. It never locks or
   modifies the source archive itself. Direct external archive replacement bypasses sidecar
   coordination and is therefore unsupported for managed packs.

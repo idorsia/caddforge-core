@@ -266,6 +266,40 @@ def test_slurm_submit_shell_commands_does_not_require_python_payload(
     assert lines[1].startswith("#SBATCH ")
 
 
+def test_default_env_cache_root_falls_back_from_foreign_shared_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared parent created read-only by another user must not fail the job."""
+    from caddforge.core.env_cache import default_environment_cache_root
+
+    pack_path = _write_env_pack(tmp_path)
+    backend = SlurmBackend(env_pack_path=pack_path)
+    job = Job(id="foreign-cache-job", tool_name="dummy", backend="slurm")
+    backend._prepare_env_pack(job)
+    scratch = tmp_path / "scratch"
+    shared = scratch / "caddforge_environments"
+    shared.mkdir(parents=True)
+    shared.chmod(0o555)
+    try:
+        if os.access(shared, os.W_OK):
+            pytest.skip("permissions are not enforced for this user")
+        completed = subprocess.run(
+            ["bash", "-c", _env_setup_script(backend.setup_commands, scratch, "9")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        cache_root = scratch / "test-user" / "caddforge_environments"
+        key = job.metadata["slurm_env_pack"]["cache_key"]
+        assert (cache_root / "environments" / key / ".caddforge_complete").is_file()
+        # Engine packs acquired in the worker resolve the same root.
+        monkeypatch.setenv("USER", "test-user")
+        assert default_environment_cache_root(scratch / "slurm-9") == cache_root
+    finally:
+        shared.chmod(0o755)
+
+
 def test_env_pack_cache_installs_once_and_reuses_without_source(tmp_path: Path) -> None:
     """A cache hit must not copy, hash, or lock the original environment pack."""
     pack_path = _write_env_pack(tmp_path)
@@ -302,6 +336,35 @@ def test_env_pack_cache_installs_once_and_reuses_without_source(tmp_path: Path) 
         text=True,
     )
     assert second.returncode == 0, second.stderr
+
+
+def test_env_pack_drops_variables_of_the_submitting_environment(tmp_path: Path) -> None:
+    """Activation variables such as RDBASE must not point workers at the submit prefix."""
+    pack_path = _write_env_pack(tmp_path)
+    backend = SlurmBackend(env_pack_path=pack_path, env_cache_dir=tmp_path / "node cache")
+    job = Job(id="leak-job", tool_name="dummy", backend="slurm")
+    backend._prepare_env_pack(job)
+    submit = tmp_path / "submit env"
+    script = "\n".join(
+        [
+            _env_setup_script(backend.setup_commands, tmp_path / "scratch", "3"),
+            'printf "%s|%s|%s|%s\\n" "${RDBASE-unset}" "${KEEP-unset}" "$CONDA_PREFIX" "$CADD_FORGE_ENV_ROOT"',
+        ]
+    )
+    environment = {
+        "PATH": os.environ["PATH"],
+        "CONDA_PREFIX": str(submit),
+        "RDBASE": f"{submit}/share/RDKit",
+        "KEEP": "/other/location",
+    }
+    completed = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, env=environment, check=False
+    )
+    assert completed.returncode == 0, completed.stderr
+    rdbase, keep, prefix, root = completed.stdout.strip().splitlines()[-1].split("|")
+    assert rdbase == "unset"
+    assert keep == "/other/location"
+    assert prefix == root
 
 
 def test_env_pack_digest_is_reused_across_backend_instances(tmp_path: Path) -> None:

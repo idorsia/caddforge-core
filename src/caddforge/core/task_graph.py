@@ -155,8 +155,12 @@ def submit_task_graph(
     local_async: bool = False,
     emit: Callable[[str], None] | None = None,
     bulk_options: dict[str, Any] | None = None,
+    bulk_config: BaseConfig | None = None,
 ) -> Job:
-    """Validate, lock and submit all nodes with a backend-owned dependency policy."""
+    """Validate, lock and submit all nodes with a backend-owned dependency policy.
+
+    A bulk worker profile may differ from the finalizer's profile.
+    """
     if parent.backend == "unsubmitted":
         parent.backend = finalizer.config.backend
     if finalizer.job.id != parent.id:
@@ -249,7 +253,7 @@ def submit_task_graph(
             if bulk_options is not None:
                 if any(task.dependencies for task in tasks):
                     raise ValueError("Bulk graph tasks must be independent")
-                backend = build_backend(parent.backend, finalizer.config, options=backend_options)
+                backend = build_backend(parent.backend, bulk_config or finalizer.config, options=backend_options)
                 entries = []
                 for task in tasks:
                     previous = read_task_result(task.job)
