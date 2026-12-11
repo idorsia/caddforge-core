@@ -1,6 +1,6 @@
 # CADDForge Core
 
-Version **0.26.1**, selected for toolbox bundle **0.27.0**.
+Release candidate **0.27.0**. Toolbox bundle **0.29.0** pins Core **0.26.1**.
 
 CADDForge Core provides the **shared abstractions, config models, and CLI** that all CADDForge
 plugin tools build on. It is intentionally lightweight and backend-agnostic so that tool-specific
