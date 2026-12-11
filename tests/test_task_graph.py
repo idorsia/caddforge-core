@@ -454,7 +454,7 @@ def test_workflow_can_opt_into_durable_deferred_slurm_submission(tmp_path, monke
     assert job.metadata["deferred"]
 
 
-def test_reviewed_completed_graph_extension_reuses_existing_child(tmp_path):
+def test_completed_graph_does_not_start_new_children(tmp_path):
     cfg = BaseConfig(registry_path=tmp_path / "registry.sqlite", backend="local")
     root = Job(id="parent", tool_name="dummy", backend="local", run_directory=tmp_path / "parent")
     original = Job(id="original", tool_name="dummy", run_directory=Path(root.run_directory) / "original")
@@ -465,8 +465,8 @@ def test_reviewed_completed_graph_extension_reuses_existing_child(tmp_path):
     old_child = read_task_result(original).extra["execution_attempt"]
     old_parent = read_task_result(root).extra["execution_attempt"]
     finalizer = Task(root, cfg, DummyReduce([original, added]), (original, added))
-    submit_task_graph(root, [first, Task(added, cfg, run)], finalizer, extend_completed=True)
-    assert read_task_result(root).extra["execution_attempt"] != old_parent
+    submit_task_graph(root, [first, Task(added, cfg, run)], finalizer)
+    assert read_task_result(root).extra["execution_attempt"] == old_parent
     assert read_task_result(original).extra["execution_attempt"] == old_child
-    assert read_task_result(added).status == JobStatus.COMPLETED
-    assert (Path(root.run_directory) / "results" / "attempts" / old_parent / "result_record.json").is_file()
+    assert read_task_result(added) is None
+    assert not Path(added.run_directory).exists()

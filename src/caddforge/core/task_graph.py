@@ -156,12 +156,10 @@ def submit_task_graph(
     emit: Callable[[str], None] | None = None,
     bulk_options: dict[str, Any] | None = None,
     bulk_config: BaseConfig | None = None,
-    extend_completed: bool = False,
 ) -> Job:
     """Validate, lock and submit all nodes with a backend-owned dependency policy.
 
-    A bulk worker profile may differ from the finalizer's profile. A reviewed
-    graph extension can re-aggregate a completed graph after adding owned tasks.
+    A bulk worker profile may differ from the finalizer's profile.
     """
     if parent.backend == "unsubmitted":
         parent.backend = finalizer.config.backend
@@ -179,39 +177,10 @@ def submit_task_graph(
         from .job_resume import check_resume_guard
         check_resume_guard()
         previous = read_task_result(parent)
-        graph_path = Path(parent.run_directory) / "execution_graph.json"
-        completed = previous is not None and previous.status == JobStatus.COMPLETED
-        if completed and not extend_completed:
+        if previous is not None and previous.status == JobStatus.COMPLETED:
             return parent
         if _task_active(parent, finalizer.config, backend_options):
-            if completed:
-                raise ExecutionUncertainError(f"Completed graph finalizer {parent.id} has not stopped")
             return parent
-        if completed:
-            recorded = json.loads(graph_path.read_text(encoding="utf-8"))
-            recorded_nodes = {
-                (node["job_id"], Path(node["run_directory"]).resolve(), tuple(node["dependencies"]),
-                 node["require_success"])
-                for node in recorded["nodes"] if node["job_id"] != parent.id
-            }
-            requested_nodes = {
-                (task.job.id, Path(task.job.run_directory).resolve(),
-                 tuple(job.id for job in task.dependencies), task.require_success)
-                for task in tasks
-            }
-            if recorded.get("parent_job_id") != parent.id or not recorded_nodes <= requested_nodes:
-                raise ValueError("A completed graph extension must retain each recorded task")
-            if recorded_nodes == requested_nodes:
-                return parent
-            root = Path(parent.run_directory).resolve()
-            for job_id, directory, _, _ in requested_nodes - recorded_nodes:
-                if directory == root or not directory.is_relative_to(root):
-                    raise ValueError("A graph extension requires new tasks inside the owning run directory")
-                task = next(task for task in tasks if task.job.id == job_id)
-                _reload(task.job)
-                if read_task_result(task.job) is not None or _task_active(task.job, task.config, backend_options):
-                    raise ExecutionUncertainError(f"New task {job_id} already has execution evidence")
-            begin_attempt(parent)
         operation = parent.metadata.get("submission_operation_id")
         operation_directories = {key: value for key, value in parent.metadata.get("child_run_directories", {}).items()
                                  if key == operation}
@@ -221,7 +190,7 @@ def submit_task_graph(
             child_run_directories={**operation_directories, **{t.job.id: str(t.job.run_directory) for t in tasks}},
         )
         atomic_write_json(
-            graph_path,
+            Path(parent.run_directory) / "execution_graph.json",
             {
                 "parent_job_id": parent.id,
                 "nodes": [
