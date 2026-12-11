@@ -452,3 +452,21 @@ def test_workflow_can_opt_into_durable_deferred_slurm_submission(tmp_path, monke
     job = submit_workflow(GraphWorkflow(), config, backend_name="slurm",
                           runs_root=tmp_path / "runs", defer_submission=True)
     assert job.metadata["deferred"]
+
+
+def test_reviewed_completed_graph_extension_reuses_existing_child(tmp_path):
+    cfg = BaseConfig(registry_path=tmp_path / "registry.sqlite", backend="local")
+    root = Job(id="parent", tool_name="dummy", backend="local", run_directory=tmp_path / "parent")
+    original = Job(id="original", tool_name="dummy", run_directory=Path(root.run_directory) / "original")
+    added = Job(id="missing", tool_name="dummy", run_directory=Path(root.run_directory) / "missing")
+    run = DummyRun(False)
+    first = Task(original, cfg, run)
+    submit_task_graph(root, [first], Task(root, cfg, DummyReduce([original]), (original,)))
+    old_child = read_task_result(original).extra["execution_attempt"]
+    old_parent = read_task_result(root).extra["execution_attempt"]
+    finalizer = Task(root, cfg, DummyReduce([original, added]), (original, added))
+    submit_task_graph(root, [first, Task(added, cfg, run)], finalizer, extend_completed=True)
+    assert read_task_result(root).extra["execution_attempt"] != old_parent
+    assert read_task_result(original).extra["execution_attempt"] == old_child
+    assert read_task_result(added).status == JobStatus.COMPLETED
+    assert (Path(root.run_directory) / "results" / "attempts" / old_parent / "result_record.json").is_file()
