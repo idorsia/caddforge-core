@@ -14,7 +14,7 @@ dependencies = [
   "pyyaml>=6.0",
   "petname>=2.6",
 ]
-version = "0.25.0"
+version = "0.26.1"
 authors = [
   { name = "Manuel Sellner", email = "manuel.sellner@idorsia.com" },
   { name = "Christoph Sager", email = "christoph.sager@idorsia.com" },

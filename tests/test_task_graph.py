@@ -430,3 +430,25 @@ def test_nested_local_graph_cancellation_stops_coordinator_before_inline_child(t
     cancel_task_graph(root, BaseConfig(registry_path=registry))
     assert cancelled == [root.id, graph.id]
     assert get_job(inline.id, registry_path=registry).status == JobStatus.CANCELLED
+
+
+def test_workflow_can_opt_into_durable_deferred_slurm_submission(tmp_path, monkeypatch):
+    from caddforge.core.execution import submit_workflow
+
+    class GraphWorkflow:
+        defer_slurm_submission = True
+        def prepare_job(self):
+            return Job("deferred", "dummy")
+
+    def defer(workflow, config, job, **kwargs):
+        assert workflow.defer_slurm_submission
+        assert config.backend == job.backend == "slurm"
+        assert (job.run_directory / "metadata.json").is_file()
+        job.metadata["deferred"] = True
+        return job
+
+    monkeypatch.setattr("caddforge.core.submission_operation.defer_workflow_submission", defer)
+    config = BaseConfig(backend="slurm", registry_path=tmp_path / "registry.sqlite")
+    job = submit_workflow(GraphWorkflow(), config, backend_name="slurm",
+                          runs_root=tmp_path / "runs", defer_submission=True)
+    assert job.metadata["deferred"]

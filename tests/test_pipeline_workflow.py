@@ -136,6 +136,37 @@ def test_changed_preparation_is_rejected_on_recovery(tmp_path, monkeypatch):
     assert any("preparation output changed" in reason for reason in review.blockers)
 
 
+def test_coordinator_recovery_requires_worker_exit_after_a_failed_result(tmp_path, monkeypatch):
+    from caddforge.core.backends.local import LocalBackend
+    from caddforge.core.execution_state import read_state
+
+    cfg, workflow = fixture(tmp_path, monkeypatch, fail=True)
+    job = workflow.submit(local_async=False)
+    ledger = json.loads((Path(job.run_directory) / "pipeline-stages.json").read_text())
+    failed = get_job(ledger["calculate"]["job_id"], registry_path=cfg.registry_path)
+    assert read_state(failed)["phase"] == "terminal"
+    assert load_result_for_job(failed).status == JobStatus.FAILED
+
+    exited = False
+    observe_status = LocalBackend.observe_status
+
+    def observe_worker(backend, child):
+        if child.id == failed.id:
+            return JobStatus.FAILED if exited else JobStatus.RUNNING
+        return observe_status(backend, child)
+
+    monkeypatch.setattr(LocalBackend, "observe_status", observe_worker)
+    args = {"registry_path": cfg.registry_path, "runs_root": tmp_path / "runs"}
+    review = plan_job_resume(job, **args)
+    assert not review.eligible
+    assert any(failed.id in reason for reason in review.blockers)
+
+    exited = True
+    review = plan_job_resume(job, **args)
+    assert review.eligible, review.blockers
+    assert any(task.job_id == failed.id and task.action == "retry stopped stage" for task in review.tasks)
+
+
 def wait_for_stage(job, registry, *, terminal=False):
     from caddforge.core.status_refresh import refresh_job_status
 

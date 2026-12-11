@@ -174,27 +174,33 @@ def plan_job_resume(job: Job, *, registry_path: Path, runs_root: Path,
             )
     for item in jobs:
         state = read_state(item)
-        monitoring = (spec.coordinator_only and item.id != current.id and
-                      observations.get(item.id) in {JobStatus.PENDING, JobStatus.RUNNING})
-        # Starting an already acknowledged child does not change a review whose
-        # only action is to reattach its coordinator. Terminal outcomes still do.
+        phase = state.get("phase")
+        observed = observations.get(item.id)
+        # Reattaching a coordinator can monitor genuinely active children.
+        # A child publishing or holding a terminal outcome must exit before
+        # the coordinator can review reuse or retry of that outcome.
+        monitoring = (
+            spec.coordinator_only
+            and item.id != current.id
+            and observed in {JobStatus.PENDING, JobStatus.RUNNING}
+            and item.status not in _TERMINAL
+            and phase not in {"publishing", "terminal", "cancelled", "rejected"}
+        )
         versions.append((item.id, state.get("attempt_id"),
-                         "active" if monitoring else state.get("phase"),
+                         "active" if monitoring else phase,
                          "active" if monitoring else item.status.value))
         if (Path(item.run_directory) / "maintenance_cancelled.json").exists():
             blockers.append(f"Maintenance was cancelled by deletion: {item.id}")
         backend = backends[item.backend]
         handle = backend.restore_handle(item)
         if handle is not None:
-            observed = observations.get(item.id)
-            monitoring_live_child = spec.coordinator_only and item.id != current.id and observed in {JobStatus.RUNNING, JobStatus.PENDING}
-            if observed not in _TERMINAL and not monitoring_live_child:
+            if observed not in _TERMINAL and not monitoring:
                 blockers.append(
                     f"Execution of {item.id} is active or uncertain; reconcile before resuming"
                 )
-        elif item.status not in _TERMINAL and state.get("phase") != "prepared":
+        elif item.status not in _TERMINAL and phase != "prepared":
             blockers.append(f"Execution of {item.id} has no confirmed stopped handle")
-        elif state.get("phase") in {"submitting", "running", "publishing", "uncertain"}:
+        elif phase in {"submitting", "running", "publishing", "uncertain"}:
             blockers.append(f"Execution of {item.id} is uncertain; reconcile before resuming")
     tasks = tuple(spec.inspect(current, cfg))
     if any(task.job_id not in {item.id for item in jobs} for task in tasks):
