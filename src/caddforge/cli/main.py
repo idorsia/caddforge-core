@@ -82,6 +82,24 @@ def pack_env(
         raise typer.Exit(code=1) from exc
 
 
+@app.command(name="inspect-env")
+def inspect_env(
+    archive: Path,
+    package: Optional[List[str]] = typer.Option(None, "--package", help="Include package version. Repeat for tools and engines."),
+) -> None:
+    """Report archive compatibility metadata without extracting the environment."""
+    import tarfile
+
+    from caddforge.core.pack_info import inspect_env_pack
+
+    try:
+        report = inspect_env_pack(archive, package or ())
+    except (OSError, EOFError, ValueError, tarfile.TarError):
+        typer.echo("Cannot verify environment. Check the archive, checksum and package records.", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(report, sort_keys=True))
+
+
 @app.command(name="list-tools")
 def list_tools() -> None:
     """List registered tools grouped by section."""
