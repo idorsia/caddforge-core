@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
 
 from caddforge.config import BaseConfig
-from caddforge.core.artifacts import InputPort
+from caddforge.core.artifacts import InputPort, OutputPort
 from caddforge.core.port_semantics import Name
 from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import Registration, scan_tools
@@ -65,6 +65,11 @@ def host_inputs(plugin: Any) -> tuple[InputPort, ...]:
     return tuple(getattr(plugin, "host_input_ports", getattr(plugin, "input_ports", ())))
 
 
+def host_outputs(plugin: Any) -> tuple[OutputPort, ...]:
+    """Allow an explicit public projection without changing pipeline result aliases."""
+    return tuple(getattr(plugin, "host_output_ports", getattr(plugin, "output_ports", ())))
+
+
 def _describe(
     registration: Registration,
     available: frozenset[str],
@@ -74,7 +79,7 @@ def _describe(
     plugin = tool.plugin
     model = tool.config_cls
     inputs = host_inputs(plugin)
-    outputs = tuple(getattr(plugin, "output_ports", ()))
+    outputs = host_outputs(plugin)
     spec = getattr(plugin, "host_spec", None)
     issues = []
     if spec is None:
@@ -99,7 +104,10 @@ def _describe(
             or not all(spec.retained_inputs.values())
         ):
             issues.append("invalid_retained_inputs")
-    destinations = {port.config_field for port in outputs if port.config_field}
+    destinations = {
+        port.config_field for port in (*getattr(plugin, "output_ports", ()), *outputs)
+        if port.config_field
+    }
     managed = set(BaseConfig.model_fields)
     editable = set(spec.editable) if spec else set()
     if (editable | bound | destinations) - fields.keys() or (

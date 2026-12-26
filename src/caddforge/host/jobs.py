@@ -109,6 +109,12 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
                     raise ProtocolError("invalid_job_root")
                 job.metadata["host_review"] = params["review"]
                 job.metadata["section"] = draft.tool.section
+                # Preserve the reviewed digests across asynchronous worker dispatch.
+                job.metadata["host_input_sha256"] = {
+                    name: [entry["asset"]["sha256"] for entry in entries]
+                    for name, entries in draft.snapshot["inputs"].items()
+                    if entries and "asset" in entries[0]
+                }
                 if draft.provider is not None:
                     draft.provider.prepared(draft.config, job, draft.snapshot["workbench"])
 

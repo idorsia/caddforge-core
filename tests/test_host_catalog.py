@@ -219,3 +219,26 @@ def test_cannot_claim_unavailable_workbench(
     assert tool["workbench_provider"]["status"] == "workspace_required"
     assert "missing:workbench.v1" in tool["blockers"]["setup"]
     assert "setup_blocked" in tool["blockers"]["execution"]
+
+
+def test_host_outputs_leave_pipeline_aliases_unchanged(tmp_path, monkeypatch):
+    from caddforge.core import OutputPort
+    from caddforge.host import OutputSemantics
+
+    install(tmp_path, monkeypatch, ["Example"])
+    import unknown_provider as provider
+
+    public = OutputPort("model", "file", "fitted", semantics=OutputSemantics(
+        "trained model", "binary", "artifact"))
+    private = OutputPort("log", "file", "log")
+    monkeypatch.setattr(provider.Example, "output_ports", (private,), raising=False)
+    monkeypatch.setattr(provider.Example, "host_output_ports", (public,), raising=False)
+    descriptor = next(t for t in catalog()["tools"] if t["id"] == "sample/novel")
+    assert [port["result_path_key"] for port in descriptor["outputs"]] == ["fitted"]
+    assert provider.Example.output_ports == (private,)
+    for field in ("source", "flag"):
+        hidden = OutputPort("log", "file", "log", config_field=field)
+        monkeypatch.setattr(provider.Example, "output_ports", (hidden,))
+        descriptor = next(t for t in catalog()["tools"] if t["id"] == "sample/novel")
+        assert "invalid_ownership" in descriptor["blockers"]["execution"]
+        assert [port["result_path_key"] for port in descriptor["outputs"]] == ["fitted"]
