@@ -1,0 +1,96 @@
+"""Target evidence is fresh and never inferred from successful tool import."""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from caddforge.host import Readiness, Requirement, Requirements, readiness
+
+
+def test_target_and_capability_isolation() -> None:
+    plan = Requirements(
+        planning=(
+            Requirement(kind="editor", name="network", remedy="Install editor"),
+            Requirement(
+                kind="presentation",
+                name="plot",
+                required=False,
+                extra="plots",
+                remedy="Install plots",
+            ),
+        ),
+        local=(),
+        allocated=(
+            Requirement(
+                kind="hardware", name="gpu", administrator=True, remedy="Choose an accelerator node"
+            ),
+        ),
+    )
+    assert readiness(plan, "planning").status == "blocked"
+    assert (
+        readiness(plan, "planning", capabilities=frozenset({"presentation:network"})).status
+        == "blocked"
+    )
+    report = readiness(plan, "planning", capabilities=frozenset({"editor:network"}))
+    assert report.status == "ready" and report.checks[1].status == "missing"
+    assert Readiness.model_validate_json(report.model_dump_json()) == report
+    assert readiness(plan, "local").status == "ready"
+    assert readiness(plan, "allocated").reason == "worker_unavailable"
+    assert readiness(plan, "allocated", on_allocated_worker=True).status == "blocked"
+    assert readiness(None, "local").status == "unknown"
+
+
+def test_java_and_dependency_remedies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    plan = Requirements(
+        local=(
+            Requirement(
+                kind="executable",
+                name="java",
+                versions=">=21",
+                version_pattern=r"openjdk (\d+\.\d+)",
+                managed_profile="java21",
+                remedy="Install Java 21",
+            ),
+            Requirement(
+                kind="package", name="pydantic", versions="<1", remedy="Use compatible package"
+            ),
+            Requirement(kind="package", name="missing-test-engine-xyz", remedy="Install engine"),
+            Requirement(kind="python", name="python", versions=">=3.10", remedy="Upgrade Python"),
+            Requirement(kind="system", name="unsupported", remedy="Choose another OS"),
+        )
+    )
+    result = readiness(plan, "local")
+    assert [r.status for r in result.checks] == [
+        "missing",
+        "incompatible",
+        "missing",
+        "ready",
+        "incompatible",
+    ]
+    assert result.checks[0].requirement.managed_profile == "java21"
+    java = tmp_path / "java"
+    for version, expected in [
+        ("17.0", "incompatible"),
+        ("21.0", "ready"),
+        ("unreported", "unknown"),
+    ]:
+        java.write_text(f'#!/bin/sh\necho "library 25.0 openjdk {version}" >&2\n')
+        java.chmod(0o700)
+        assert readiness(plan, "local").checks[0].status == expected
+
+
+def test_timeout_is_local_to_one_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    python = Path(sys.executable)
+    monkeypatch.setenv("PATH", str(python.parent))
+    item = Requirement(
+        kind="executable",
+        name=python.name,
+        arguments=("-c", "import time; time.sleep(20)"),
+        timeout_seconds=0.1,
+        remedy="Check worker availability",
+    )
+    result = readiness(Requirements(local=(item,), planning=()), "local")
+    assert result.status == "unknown" and result.checks[0].status == "timeout"
+    assert readiness(Requirements(local=()), "local").status == "ready"

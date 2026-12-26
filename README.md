@@ -1433,3 +1433,38 @@ The contract fingerprint covers protocol, producer declarations, schema, field
 ownership and ports. The descriptor fingerprint also covers resolved defaults,
 tool ID, provider version and issues. Re-evaluate available capabilities independently.
 The package version and GUI descriptor version do not select the protocol.
+
+### Readiness and local process preview (unreleased)
+
+In a trusted installation start `python -m caddforge.host` with separate stdin,
+stdout and stderr pipes. Use four unsigned big-endian bytes for the UTF-8 JSON
+byte count, then the JSON object, at most 4 MiB per frame. Send one request at
+a time. Drain stderr for diagnostics. Use a client deadline covering discovery
+and the sum of configured probe timeouts. Close the process on timeout or loss
+of framing. Truncated or oversized input ends the session. Replies echo the
+string ID (1–128 characters) with either `result` or a stable `error` code.
+Invalid requests without a usable ID receive null.
+
+```json
+{"id":"1","method":"hello","params":{"protocol":[1,0],"required":["readiness"]}}
+```
+
+A major mismatch or missing required capability blocks negotiation. The lower
+minor wins. Ignore unknown optional fields. Call `catalog` for descriptors or
+`readiness` with `{"tool":"section/name","target":"local"}` independently.
+Use `shutdown` to exit. This preview only advertises read-only operations.
+
+Producers declare `HostSpec(requirements=Requirements(...))`. Each target
+(`planning`, `local`, `allocated`) takes a tuple of `Requirement` objects.
+An empty tuple explicitly declares no checks. An omitted target is unknown.
+For example, a Python dependency can declare `kind="package"`, its distribution
+name, `versions=">=1.0"` and an actionable `remedy`. Executable probes use a
+producer-defined argument vector and a single-capture version pattern when
+constrained. Package versions use PEP 440. Platform identifiers match Python's
+platform.system() and platform.machine(). Trusted adapters supply namespaced
+capability identifiers such as `hardware:gpu` or `editor:network`.
+Optional observations remain visible without blocking. Installation extras,
+managed profiles and administrative actions are advice only. No installation
+is performed. Each request probes afresh. A login process cannot attest worker
+readiness. Run the Python readiness function on the allocation with
+`on_allocated_worker=True` and observed capabilities for that worker.

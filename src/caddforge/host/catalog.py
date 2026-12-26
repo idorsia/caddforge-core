@@ -15,6 +15,8 @@ from caddforge.core.port_semantics import Name
 from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import Registration, scan_tools
 
+from .readiness import Requirements
+
 PROTOCOL = (1, 0)
 
 
@@ -33,6 +35,7 @@ class HostSpec(BaseModel):
     contract: int = Field(default=1, strict=True)
     visibility: Literal["public", "internal"] = "public"
     operation: Literal["batch", "session", "coordinator"] = "batch"
+    requirements: Requirements | None = None
     editable: tuple[Name, ...] = ()
     setup: Capabilities | None = None
     execution: Capabilities | None = None

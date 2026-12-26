@@ -11,6 +11,7 @@ dependencies = [
   "conda-pack>=0.9.1",
   "typer>=0.9",
   "pydantic>=2.5",
+  "packaging>=23",
   "pyyaml>=6.0",
   "petname>=2.6",
 ]
