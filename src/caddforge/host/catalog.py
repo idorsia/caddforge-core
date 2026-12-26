@@ -104,7 +104,10 @@ def _describe(
             or not all(spec.retained_inputs.values())
         ):
             issues.append("invalid_retained_inputs")
-    destinations = {port.config_field for port in outputs if port.config_field}
+    destinations = {
+        port.config_field for port in (*getattr(plugin, "output_ports", ()), *outputs)
+        if port.config_field
+    }
     managed = set(BaseConfig.model_fields)
     editable = set(spec.editable) if spec else set()
     if (editable | bound | destinations) - fields.keys() or (

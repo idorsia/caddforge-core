@@ -236,3 +236,9 @@ def test_host_outputs_leave_pipeline_aliases_unchanged(tmp_path, monkeypatch):
     descriptor = next(t for t in catalog()["tools"] if t["id"] == "sample/novel")
     assert [port["result_path_key"] for port in descriptor["outputs"]] == ["fitted"]
     assert provider.Example.output_ports == (private,)
+    for field in ("source", "flag"):
+        hidden = OutputPort("log", "file", "log", config_field=field)
+        monkeypatch.setattr(provider.Example, "output_ports", (hidden,))
+        descriptor = next(t for t in catalog()["tools"] if t["id"] == "sample/novel")
+        assert "invalid_ownership" in descriptor["blockers"]["execution"]
+        assert [port["result_path_key"] for port in descriptor["outputs"]] == ["fitted"]
