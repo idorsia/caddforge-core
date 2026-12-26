@@ -22,6 +22,8 @@ from caddforge.core.pack_info import inspect_env_pack
 def _pack(path: Path, version: str = "3.12", *, other: str = "linux-64") -> str:
     with tarfile.open(path, "w:gz") as stream:
         for name, value in {
+            "conda-meta/mutex.json": '{"name":"_libgcc_mutex","version":"0.1"}',
+            "lib/python3.12/site-packages/python-9.dist-info/METADATA": "Name: python\nVersion: 9\n",
             "conda-meta/python.json": json.dumps(
                 {
                     "name": "python",
@@ -93,3 +95,15 @@ def test_reader_waits_for_rebuild(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         result = reader.result(timeout=5)
     assert result["sha256"] == digest and result["sidecar_verified"]
     assert result["packages"] == {"python": "3.10", "caddforge-core": None}
+
+
+def test_interpreter_mismatch_and_gzip_integrity(tmp_path: Path) -> None:
+    path = tmp_path / "environment.tar.gz"
+    _pack(path, "3.10")
+    with pytest.raises(ValueError, match="Python"):
+        inspect_env_pack(path, ["demo"])
+    data = path.read_bytes()
+    for broken in (data[:-8], data[:-8] + bytes(8)):
+        path.write_bytes(broken)
+        env_pack.sidecar_path_for(path).write_text(hashlib.sha256(broken).hexdigest())
+        assert CliRunner().invoke(app, ["inspect-env", str(path)]).exit_code == 1

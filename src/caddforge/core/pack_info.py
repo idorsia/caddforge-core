@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
 import tarfile
@@ -12,7 +13,7 @@ from pathlib import Path
 from .env_pack import read_sha256_sidecar, shared_packaging_lock_if_present, sidecar_path_for
 from .filesystem import file_sha256
 
-_MAX_RECORD = 4 * 1024 * 1024
+_MAX_RECORD = 16 * 1024 * 1024
 
 
 def _name(value: str) -> str:
@@ -24,15 +25,20 @@ def _name(value: str) -> str:
 def _inventory(archive: Path, names: set[str]) -> tuple[dict[str, str | None], str | None]:
     versions: dict[str, str | None] = dict.fromkeys(sorted(names))
     targets = set()
-    with tarfile.open(archive, "r|gz") as stream:
+    interpreters = set()
+    with (
+        gzip.open(archive, "rb") as compressed,
+        tarfile.open(fileobj=compressed, mode="r|") as stream,
+    ):
         for member in stream:
             if not member.isfile():
                 continue
             path = member.name.removeprefix("./")
             conda = re.fullmatch(r"conda-meta/[^/]+\.json", path)
-            if not conda and not re.fullmatch(
-                r"(?:lib/python\d+\.\d+|Lib)/site-packages/[^/]+\.dist-info/METADATA", path
-            ):
+            distribution = re.fullmatch(
+                r"(?:lib/python(\d+\.\d+)|Lib)/site-packages/[^/]+\.dist-info/METADATA", path
+            )
+            if not conda and not distribution:
                 continue
             if member.size > _MAX_RECORD:
                 raise ValueError("Oversized package metadata")
@@ -57,9 +63,13 @@ def _inventory(archive: Path, names: set[str]) -> tuple[dict[str, str | None], s
             else:
                 headers = BytesHeaderParser().parsebytes(data)
                 name, version = headers.get("Name"), headers.get("Version")
-            if not isinstance(name, str) or _name(name) not in names:
+            if not isinstance(name, str):
                 continue
-            key = _name(name)
+            key = re.sub(r"[-_.]+", "-", name.lower())
+            if key not in names or (key == "python" and not conda):
+                continue
+            if distribution and distribution[1]:
+                interpreters.add(distribution[1])
             if not isinstance(version, str) or not re.fullmatch(
                 r"\d[A-Za-z0-9.!_-]{0,95}(?:\+[A-Za-z0-9._-]+)?", version
             ):
@@ -67,6 +77,14 @@ def _inventory(archive: Path, names: set[str]) -> tuple[dict[str, str | None], s
             if versions[key] not in (None, version):
                 raise ValueError("Conflicting package versions")
             versions[key] = version
+        # Tar ends before the gzip trailer. Force CRC and length verification.
+        while compressed.read(1024 * 1024):
+            pass
+    python = versions["python"]
+    if len(interpreters) > 1 or (
+        python and interpreters and ".".join(python.split(".")[:2]) not in interpreters
+    ):
+        raise ValueError("Conflicting Python package directories")
     if len(targets) > 1:
         raise ValueError("Conflicting platform records")
     return versions, next(iter(targets), None)
