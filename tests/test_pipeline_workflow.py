@@ -583,7 +583,8 @@ def test_failed_first_shard_cannot_hide_modified_sibling(tmp_path, monkeypatch):
     assert not (root / "stages/split/shard_00000/results/attempts").exists()
 
 
-def test_single_scatter_gzip_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupt", [None, "before", "after"])
+def test_single_scatter_gzip_output(tmp_path, monkeypatch, interrupt):
     import gzip
 
     cfg, workflow = table_fixture(tmp_path, monkeypatch)
@@ -591,7 +592,32 @@ def test_single_scatter_gzip_output(tmp_path, monkeypatch):
     stage.scatter.chunk_size = 10
     path = tmp_path / "selected.csv.gz"
     stage.config["output"] = str(path)
-    parent = workflow.submit(local_async=False)
+    from caddforge.pipeline.executor import PipelineExecutor
+
+    original = PipelineExecutor._persist_completed_result
+
+    def save(job, result):
+        if interrupt == "before":
+            raise OSError("interruption before canonical commit")
+        original(job, result)
+        if interrupt == "after":
+            raise OSError("interruption after canonical commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PipelineExecutor, "_persist_completed_result", staticmethod(save))
+        parent = workflow.submit(local_async=False)
+    if interrupt:
+        assert load_result_for_job(parent).status == JobStatus.FAILED
+        args = dict(registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+        review = wait_stopped(lambda: plan_job_resume(parent, **args))
+        assert review.eligible, review.blockers
+        parent = resume_recorded_job(
+            parent,
+            **args,
+            expected_fingerprint=review.fingerprint,
+            idempotency_key="recover-compression",
+            local_async=False,
+        )
     result = load_result_for_job(parent)
     assert result.status == JobStatus.COMPLETED, result.to_dict()
     with gzip.open(path, "rt") as data:
@@ -608,3 +634,17 @@ def test_unconfirmed_cancelled_shard_is_not_retryable(tmp_path):
     set_phase(child, "cancelled")
     with pytest.raises(ExecutionUncertainError):
         action(child, BaseConfig())
+
+
+def test_concurrent_shards_use_distinct_gzip_staging(tmp_path, monkeypatch):
+    import gzip
+
+    cfg, workflow = table_fixture(tmp_path, monkeypatch)
+    paths = [tmp_path / f"{label}.csv.gz" for label in ("a", "b")]
+    cfg.pipeline.stages[1].config["output"] = [str(path) for path in paths]
+    parent = workflow.submit(local_async=False)
+    result = load_result_for_job(parent)
+    assert result.status == JobStatus.COMPLETED, result.to_dict()
+    for path, expected in zip(paths, ["a,1", "b,2"], strict=True):
+        with gzip.open(path, "rt") as data:
+            assert data.read().splitlines() == ["id,rank", expected]

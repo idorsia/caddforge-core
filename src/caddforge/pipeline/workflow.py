@@ -331,25 +331,34 @@ class DurablePipelineExecutor(PipelineExecutor):
             directory = self.root / "stages" / stage.id / "pending-compression"
             directory.mkdir(parents=True, exist_ok=True)
             for index, boundary in enumerate(state.outputs):
-                path = directory / f"{index}{boundary.staging_path.suffix}"
+                key = shards.digest([boundary.config_field, boundary.requested_path])
+                path = directory / f"{key}{boundary.staging_path.suffix}"
                 prepared[boundary.config_field] = path
                 state.outputs[index] = replace(boundary, staging_path=path)
             # Cleanup must not remove worker-owned files on cancellation or timeout.
             state.staged_output_paths.clear()
+            state.retain_source = True
         return prepared, state
+
+    @staticmethod
+    def _persist_completed_result(job: Job, result: Result) -> None:
+        """Commit transformed paths and their checksums in one canonical record."""
+        from caddforge.core.artifacts import output_checksums
+
+        if "verify_output_collections" in job.metadata:
+            result.extra["committed_outputs"] = output_checksums(
+                result.paths, job.metadata["verify_output_collections"]
+            )
+        PipelineExecutor._persist_completed_result(job, result)
 
     def _finalize_gz_result(self, job: Job, result: Result, state: Any) -> None:
         """Journal stable paths after any compressed output has been published."""
         if "shard_index" in job.metadata:
             shards.result_evidence(job, result)
-        super()._finalize_gz_result(job, result, state)
-        if "shard_index" in job.metadata and state.outputs:
-            from caddforge.core.artifacts import output_checksums
-
-            result.extra["committed_outputs"] = output_checksums(
-                result.paths, job.metadata["verify_output_collections"]
-            )
-            self._persist_completed_result(job, result)
+        if state.outputs:
+            super()._finalize_gz_result(job, result, state)
+            # Only now may cleanup retire the verified private staging files.
+            state.staged_output_paths.update(boundary.staging_path for boundary in state.outputs)
         if "shard_index" in job.metadata:
             record = self.ledger[job.metadata["stage_id"]]["shards"][
                 str(job.metadata["shard_index"])

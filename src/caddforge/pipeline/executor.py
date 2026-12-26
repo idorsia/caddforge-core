@@ -82,6 +82,7 @@ class _GzipBoundaryState:
     input_remaps: dict[Path, Path] = field(default_factory=dict)
     outputs: list[_GzipOutputBoundary] = field(default_factory=list)
     staged_output_paths: set[Path] = field(default_factory=set)
+    retain_source: bool = False
 
 
 class PipelineExecutor:
@@ -632,7 +633,7 @@ class PipelineExecutor:
                     )
                 continue
             result.paths[boundary.result_path_key] = finalize_output(
-                produced_path, boundary.requested_path
+                produced_path, boundary.requested_path, retain_source=state.retain_source
             )
 
         for key, raw_path in list(result.paths.items()):
