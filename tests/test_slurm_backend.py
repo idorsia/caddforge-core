@@ -279,6 +279,7 @@ def test_default_env_cache_root_falls_back_from_foreign_shared_parent(
     scratch = tmp_path / "scratch"
     shared = scratch / "caddforge_environments"
     shared.mkdir(parents=True)
+    shared.parent.chmod(0o700)
     shared.chmod(0o555)
     try:
         if os.access(shared, os.W_OK):
@@ -463,6 +464,8 @@ def test_env_pack_cache_removes_expired_unlocked_entry(tmp_path: Path) -> None:
     cache_root = tmp_path / "cache"
     stale_entry = cache_root / "environments" / "stale--digest"
     stale_entry.mkdir(parents=True)
+    cache_root.chmod(0o700)
+    stale_entry.parent.chmod(0o700)
     stale_marker = stale_entry / ".last_used"
     stale_marker.touch()
     old = time.time() - (15 * 24 * 60 * 60)
@@ -616,3 +619,17 @@ def test_slurm_runner_continues_when_registry_update_fails(monkeypatch, tmp_path
     recorded = get_job(job.id, registry_path=registry)
     assert recorded is not None
     assert recorded.status == JobStatus.PENDING
+
+
+def test_cache_refuses_redirected_storage(tmp_path: Path) -> None:
+    target = tmp_path / "untrusted"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    backend = SlurmBackend(env_pack_path=_write_env_pack(tmp_path), env_cache_dir=alias)
+    backend._prepare_env_pack(Job(id="unsafe", tool_name="dummy", backend="slurm"))
+    proc = subprocess.run(["bash", "-c", _env_setup_script(backend.setup_commands, tmp_path / "scratch", "4")],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "Unsafe environment cache" in proc.stderr
+    assert not list(target.iterdir())

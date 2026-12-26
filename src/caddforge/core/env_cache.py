@@ -116,6 +116,8 @@ def default_environment_cache_root(scratch_dir: Path | None = None) -> Path:
         Path: Cache root directory.
     """
     user = os.environ.get("USER") or _safe_user()
+    if user in (".", "..") or Path(user).name != user:
+        raise EnvironmentPackError("Invalid user cache name")
     if scratch_dir is not None:
         base = Path(scratch_dir).parent
         for candidate in (base / "caddforge_environments" / user, base / user / "caddforge_environments"):
@@ -199,9 +201,12 @@ def packed_environment(
     key = environment_cache_key(pack_path.name, digest)
     cache_root = Path(cache_root).expanduser()
     environments, locks, staging = (cache_root / name for name in ("environments", "locks", "staging"))
-    for directory in (environments, locks, staging):
-        directory.mkdir(parents=True, exist_ok=True)
+    for directory in (cache_root, environments, locks, staging):
+        if not _writable_directory(directory):
+            raise EnvironmentPackError(f"Unsafe or unwritable cache directory: {directory}")
     root = environments / key
+    if root.is_symlink() or (locks / f"{key}.lock").is_symlink():
+        raise EnvironmentPackError("Cache entries and locks cannot be symlinks")
     with (locks / f"{key}.lock").open("a+", encoding="utf-8") as lock:
         while True:
             _flock(lock, fcntl.LOCK_SH, lock_timeout_seconds, key)
@@ -231,7 +236,19 @@ def _safe_user() -> str:
 def _writable_directory(path: Path) -> bool:
     """Create ``path`` if needed and report whether it is a writable directory."""
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        path = path.absolute()
+        for part in (*reversed(path.parents), path):
+            if part.is_symlink():
+                return False
+            if not part.exists():
+                part.mkdir(mode=0o700, exist_ok=True)
+            info = part.lstat()
+            if info.st_uid not in {0, os.geteuid()} or not part.is_dir() or part.is_symlink():
+                return False
+            if info.st_mode & 0o022 and (part == path or not info.st_mode & 0o1000):
+                return False
+        if info.st_uid != os.geteuid():
+            return False
     except OSError:
         return False
     return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
@@ -255,7 +272,9 @@ def _flock(handle, mode: int, timeout: float, key: str) -> None:
 def _is_complete(root: Path, digest: str) -> bool:
     marker = root / COMPLETE_MARKER
     try:
-        return (root / "bin" / "python").exists() and marker.read_text().strip() == digest
+        python = root / "bin" / "python"
+        return (python.is_file() and os.access(python, os.X_OK)
+                and not marker.is_symlink() and marker.read_text().strip() == digest)
     except OSError:
         return False
 
@@ -278,8 +297,8 @@ def _install(pack_path: Path, digest: str, root: Path, staging: Path, key: str) 
             )
         _run(["tar", "-xzf", str(archive), "-C", str(stage)], "unpack")
         python = stage / "bin" / "python"
-        if not python.exists():
-            raise EnvironmentPackError(f"Environment pack {pack_path} contains no bin/python")
+        if not python.is_file() or not os.access(python, os.X_OK):
+            raise EnvironmentPackError(f"Environment pack {pack_path} contains no executable bin/python")
         stage.rename(root)
         unpack = root / "bin" / "conda-unpack"
         if unpack.exists():

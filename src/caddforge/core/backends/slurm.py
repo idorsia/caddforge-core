@@ -119,6 +119,29 @@ class SlurmJobHandle:
         self.slurm_job_id = slurm_job_id
 
 
+# Match env_cache._writable_directory without relying on a system Python.
+_PRIVATE_CACHE = r"""
+private_cache_dir() {
+  local target="$1" item mode owner
+  [[ "$target" = /* && "$(realpath -m -- "$target")" = "$target" ]] || return 1
+  item="$target"
+  while [[ "$item" != / ]]; do
+    if [[ -e "$item" || -L "$item" ]]; then
+      [[ -d "$item" && ! -L "$item" ]] || return 1
+      read -r owner mode < <(stat -c '%u %a' -- "$item") || return 1
+      (( owner == EUID || owner == 0 )) || return 1
+      if (( 8#$mode & 0022 )); then
+        [[ "$item" != "$target" ]] && (( 8#$mode & 01000 )) || return 1
+      fi
+    fi
+    item="$(dirname -- "$item")"
+  done
+  (umask 077; mkdir -p -- "$target") || return 1
+  [[ -O "$target" && -w "$target" && -x "$target" && ! -L "$target" ]]
+}
+""".strip().splitlines()
+
+
 class SlurmBackend(Backend):
     """Backend that submits jobs to Slurm via `sbatch`.
 
@@ -598,7 +621,7 @@ class SlurmBackend(Backend):
             'SLURM_TMPDIR="${SCRATCH_BASE:-/tmp}/slurm_${USER:-unknown}_${SLURM_JOB_ID:-manual_$$}"',
             "export SLURM_TMPDIR",
             'export CADD_FORGE_SCRATCH_DIR="$SLURM_TMPDIR"',
-            'mkdir -p "$SLURM_TMPDIR"',
+            'mkdir -p -m 700 "$SLURM_TMPDIR"',
             "",
             'CADD_FORGE_TMP="$SLURM_TMPDIR/caddforge"',
             'mkdir -p "$CADD_FORGE_TMP"',
@@ -722,8 +745,7 @@ class SlurmBackend(Backend):
                         '"$SCRATCH_BASE/${USER:-unknown}/caddforge_environments"; do'
                     ),
                     (
-                        '  if mkdir -p "$candidate" 2>/dev/null && '
-                        '[[ -w "$candidate" && -x "$candidate" ]]; then'
+                        '  if private_cache_dir "$candidate" 2>/dev/null; then'
                     ),
                     '    ENV_CACHE_ROOT="$candidate"',
                     "    break",
@@ -743,6 +765,7 @@ class SlurmBackend(Backend):
             timeout = _ENV_CACHE_LOCK_TIMEOUT_SECONDS
             commands.extend(
                 [
+                    *_PRIVATE_CACHE,
                     *cache_root_lines,
                     'ENV_CACHE_ENVS="$ENV_CACHE_ROOT/environments"',
                     'ENV_CACHE_LOCKS="$ENV_CACHE_ROOT/locks"',
@@ -750,7 +773,10 @@ class SlurmBackend(Backend):
                     f"ENV_CACHE_KEY={shlex.quote(cache_key)}",
                     'CADD_FORGE_ENV_ROOT="$ENV_CACHE_ENVS/$ENV_CACHE_KEY"',
                     'ENV_CACHE_LOCK="$ENV_CACHE_LOCKS/$ENV_CACHE_KEY.lock"',
-                    'mkdir -p "$ENV_CACHE_ENVS" "$ENV_CACHE_LOCKS" "$ENV_CACHE_STAGING"',
+                    'for dir in "$ENV_CACHE_ROOT" "$ENV_CACHE_ENVS" "$ENV_CACHE_LOCKS" "$ENV_CACHE_STAGING"; do',
+                    '  private_cache_dir "$dir" || { echo "Unsafe environment cache directory" >&2; exit 1; }',
+                    'done',
+                    '[[ ! -L "$ENV_CACHE_LOCK" && ! -L "$CADD_FORGE_ENV_ROOT" ]] || exit 1',
                     "# Remove expired entries only when no job holds their shared lock.",
                     "while IFS= read -r -d '' marker; do",
                     '  entry="${marker%/.last_used}"',
@@ -772,7 +798,7 @@ class SlurmBackend(Backend):
                     '    echo "Timed out waiting for cached environment $ENV_CACHE_KEY" >&2',
                     "    exit 1",
                     "  fi",
-                    '  if [[ -x "$CADD_FORGE_ENV_ROOT/bin/python" &&',
+                    '  if [[ -f "$CADD_FORGE_ENV_ROOT/bin/python" && -x "$CADD_FORGE_ENV_ROOT/bin/python" &&',
                     '        -f "$CADD_FORGE_ENV_ROOT/.caddforge_complete" &&',
                     '        "$(cat "$CADD_FORGE_ENV_ROOT/.caddforge_complete")" '
                     '== "$ENV_PACK_SHA256" ]]; then',
@@ -783,7 +809,7 @@ class SlurmBackend(Backend):
                     '    echo "Timed out installing cached environment $ENV_CACHE_KEY" >&2',
                     "    exit 1",
                     "  fi",
-                    '  if [[ ! -x "$CADD_FORGE_ENV_ROOT/bin/python" ||',
+                    '  if [[ ! -f "$CADD_FORGE_ENV_ROOT/bin/python" || ! -x "$CADD_FORGE_ENV_ROOT/bin/python" ||',
                     '        ! -f "$CADD_FORGE_ENV_ROOT/.caddforge_complete" ||',
                     '        "$(cat "$CADD_FORGE_ENV_ROOT/.caddforge_complete" '
                     '2>/dev/null || true)" != "$ENV_PACK_SHA256" ]]; then',
@@ -803,7 +829,7 @@ class SlurmBackend(Backend):
                     "        exit 1",
                     "      fi",
                     '      tar -xzf "$ENV_PACK_COPY" -C "$ENV_STAGE"',
-                    '      if [[ ! -x "$ENV_STAGE/bin/python" ]]; then',
+                    '      if [[ ! -f "$ENV_STAGE/bin/python" || ! -x "$ENV_STAGE/bin/python" ]]; then',
                     '        echo "Packed environment does not contain executable bin/python" >&2',
                     "        exit 1",
                     "      fi",
@@ -889,7 +915,7 @@ class SlurmBackend(Backend):
             'SLURM_TMPDIR="${SCRATCH_BASE:-/tmp}/slurm_${USER:-unknown}_${SLURM_JOB_ID:-manual_$$}"',
             "export SLURM_TMPDIR",
             'export CADD_FORGE_SCRATCH_DIR="$SLURM_TMPDIR"',
-            'mkdir -p "$SLURM_TMPDIR"',
+            'mkdir -p -m 700 "$SLURM_TMPDIR"',
             "",
             'CADD_FORGE_TMP="$SLURM_TMPDIR/caddforge"',
             'mkdir -p "$CADD_FORGE_TMP"',

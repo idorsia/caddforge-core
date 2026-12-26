@@ -141,6 +141,7 @@ def test_default_root_falls_back_when_shared_parent_is_foreign(tmp_path, monkeyp
     scratch = base / "slurm_tester_42"
     shared = base / "caddforge_environments"
     shared.mkdir(parents=True)
+    shared.parent.chmod(0o700)
     shared.chmod(0o555)  # created by another user without write access
     try:
         if os.access(shared, os.W_OK):
@@ -170,3 +171,25 @@ def test_reviewed_digest_rejects_replaced_pack(tmp_path):
         pack, tmp_path / "cache", expected_sha256=reviewed
     ):
         pass
+
+
+def test_private_cache_rejects_redirected_paths_and_repairs_permissions(tmp_path):
+    pack = _make_pack(tmp_path)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(foreign, target_is_directory=True)
+    with pytest.raises(EnvironmentPackError, match="Unsafe"):
+        with packed_environment(pack, alias / "cache"):
+            pytest.fail()
+    assert not (foreign / "cache").exists()
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    with pytest.raises(EnvironmentPackError, match="Unsafe"):
+        with packed_environment(pack, unsafe):
+            pytest.fail()
+    with packed_environment(pack, tmp_path / "cache") as env:
+        env.python.chmod(0o644)
+    with packed_environment(pack, tmp_path / "cache") as repaired:
+        assert os.access(repaired.python, os.X_OK)

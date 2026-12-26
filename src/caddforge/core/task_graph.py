@@ -253,7 +253,11 @@ def submit_task_graph(
             if bulk_options is not None:
                 if any(task.dependencies for task in tasks):
                     raise ValueError("Bulk graph tasks must be independent")
-                backend = build_backend(parent.backend, bulk_config or finalizer.config, options=backend_options)
+                profile = (bulk_config or finalizer.config).model_copy(
+                    update={"registry_path": finalizer.config.registry_path}
+                )
+                backend = build_backend(parent.backend, profile, options=backend_options)
+                array_nodes = effective_nodes or profile.slurm_nodes
                 entries = []
                 for task in tasks:
                     previous = read_task_result(task.job)
@@ -262,7 +266,7 @@ def submit_task_graph(
                     if task.job.id in active:
                         handles[task.job.id] = backend.restore_handle(task.job)
                     else:
-                        entries.append((task.job, TaskRunner(task, effective_nodes)))
+                        entries.append((task.job, TaskRunner(task, array_nodes)))
                 if entries:
                     handles.update(backend.submit_bulk(entries, **bulk_options))
             for task in [*tasks, finalizer]:
