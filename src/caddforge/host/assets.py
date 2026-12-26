@@ -38,13 +38,49 @@ def page(params: dict[str, Any], maximum: int = 100) -> tuple[int, int]:
     return offset, limit
 
 
+def result_location(root: Path, job: str, attempt: str | None, key: str) -> Path:
+    """Address one independent retained-result issuance record."""
+    from .catalog import fingerprint
+
+    return root / "results" / fingerprint([job, attempt, key])
+
+
+def issued_result(root: Path, handle: str, manifest: dict[str, Any]) -> bool:
+    """Check a claimed producer against the record outside the asset directory."""
+    source = manifest.get("producer")
+    if not isinstance(source, dict) or handle != manifest.get("handle"):
+        return False
+    if not all(
+        isinstance(source.get(name), str) and source[name]
+        for name in ("job", "result_path_key", "tool")
+    ):
+        return False
+    if source.get("attempt") is not None and not isinstance(source["attempt"], str):
+        return False
+    path = (
+        result_location(root, source["job"], source.get("attempt"), source["result_path_key"])
+        / "asset.json"
+    )
+    try:
+        return json.loads(path.read_text()) == manifest
+    except (OSError, ValueError):
+        return False
+
+
 class Assets:
     """Resolve only handles issued inside a private state directory."""
 
     def __init__(self, root: Path):
         self.root = root / "assets"
 
-    def publish(self, source: Path, suffix: str, expected: str) -> dict[str, Any]:
+    def publish(
+        self,
+        source: Path,
+        suffix: str,
+        expected: str,
+        *,
+        producer: dict[str, str | None] | None = None,
+    ) -> dict[str, Any]:
         """Retain a verified independent copy, then publish its handle."""
         if not re.fullmatch(r"(?:\.[a-zA-Z0-9_-]{1,16}){0,2}", suffix):
             raise ProtocolError("invalid_suffix")
@@ -61,6 +97,8 @@ class Assets:
             "sha256": expected,
             "size": destination.stat().st_size,
         }
+        if producer is not None:
+            record["producer"] = producer
         atomic_write_json(directory / "manifest.json", record)
         return record
 

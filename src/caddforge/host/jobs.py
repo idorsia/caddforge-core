@@ -12,13 +12,13 @@ from caddforge.config import BaseConfig
 from caddforge.core.execution import load_result_for_job, submit_workflow
 from caddforge.core.execution_state import TERMINAL, submission_lock
 from caddforge.core.filesystem import atomic_write_json, file_sha256
-from caddforge.core.job import Job
+from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_control import cancel_workflow_job
 from caddforge.core.job_logs import iter_job_log_sources
 from caddforge.core.lifecycle import JobPreparationError
 from caddforge.core.status_refresh import get_refreshed_job
 
-from .assets import Assets, ProtocolError, page, token
+from .assets import Assets, ProtocolError, page, result_location, token
 from .catalog import fingerprint
 from .editors import reviewed
 
@@ -165,15 +165,36 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
         source = (directory / result.paths[name]).resolve()
         row = {"kind": kind, "name": name, "available": False}
         if directory in source.parents and source.is_file():
-            location = (
-                root
-                / "results"
-                / fingerprint([job.id, result.extra.get("execution_attempt"), name])
-            )
+            attempt = result.extra.get("execution_attempt")
+            location = result_location(root, job.id, attempt, name)
             with submission_lock(location):
                 record = location / "asset.json"
                 if not record.exists():
-                    asset = Assets(root).publish(source, source.suffix, file_sha256(source))
+                    digest = file_sha256(source)
+                    producer = None
+                    hashes = result.extra.get("retained_sha256", {})
+                    if (
+                        job.status == result.status == JobStatus.COMPLETED
+                        and descriptor["id"] == f"{job.metadata.get('section')}/{job.tool_name}"
+                        and result.tool_name == job.tool_name
+                        and isinstance(hashes, dict)
+                        and name in hashes
+                        and any(
+                            port["result_path_key"] == name
+                            and (port.get("semantics") or {}).get("reusable") is True
+                            for port in descriptor["outputs"]
+                        )
+                    ):
+                        if hashes[name] != digest:
+                            raise ProtocolError("stale_result")
+                        producer = {
+                            "tool": descriptor["id"],
+                            "attempt": attempt,
+                            "job": job.id,
+                            "result_path_key": name,
+                            "sha256": digest,
+                        }
+                    asset = Assets(root).publish(source, source.suffix, digest, producer=producer)
                     atomic_write_json(record, asset)
                 row.update(available=True, asset=json.loads(record.read_text()))
         rows.append(row)
