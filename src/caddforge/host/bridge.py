@@ -18,7 +18,7 @@ from .assets import Assets, ProtocolError
 from .catalog import PROTOCOL, HostSpec, catalog
 from .drafts import prepare
 from .editors import editor
-from .jobs import job_action, review, submit
+from .jobs import job_action, lookup, review, submit
 from .readiness import readiness
 
 MAX_FRAME = 4 * 1024 * 1024
@@ -32,6 +32,7 @@ WORKSPACE = frozenset(
         "prepare",
         "review",
         "submit",
+        "lookup",
         "status",
         "cancel",
         "logs",
@@ -109,6 +110,8 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
             }
         if method == "review":
             return review(root, params, features)
+        if method == "lookup":
+            return lookup(root, params)
         if method == "submit":
             return submit(root, params, features)
         return job_action(root, method, params)

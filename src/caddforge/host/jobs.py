@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -34,23 +35,61 @@ def review(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
         return {"review": key, "fingerprint": digest, "snapshot": draft.snapshot}
 
 
+def _intent(root: Path, params: dict[str, Any]) -> Path:
+    if params.keys() != {"review", "fingerprint", "key"} or not all(
+        isinstance(params[k], str) and params[k] for k in ("review", "fingerprint")
+    ):
+        raise ProtocolError("invalid_submission")
+    if not isinstance(params["key"], str) or not 1 <= len(params["key"]) <= 128:
+        raise ProtocolError("invalid_key")
+    return root / "intents" / fingerprint(params["key"]) / "intent.json"
+
+
+def _recorded(path: Path, params: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        intent = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise ProtocolError("submission_uncertain") from error
+    if not isinstance(intent, dict) or not isinstance(intent.get("request"), dict):
+        raise ProtocolError("submission_uncertain")
+    if intent["request"] != params:
+        raise ProtocolError("key_conflict")
+    if (
+        not isinstance(intent.get("job_id"), str)
+        or not intent["job_id"]
+        or intent.get("phase") not in ("prepared", "preparation_failed", "submitted")
+    ):
+        raise ProtocolError("submission_uncertain")
+    return {"job": intent["job_id"], "phase": intent["phase"]}
+
+
+def lookup(root: Path, params: dict[str, Any]) -> dict[str, Any]:
+    """Observe an exact durable request without submitting, reserving or running callbacks."""
+    path = _intent(root, params)
+    try:
+        with submission_lock(path.parent, observe_only=True):
+            result = _recorded(path, params)
+    except FileNotFoundError:
+        if _recorded(path, params) is not None:
+            raise ProtocolError("submission_uncertain")
+        result = None
+    except OSError as exc:
+        raise ProtocolError("submission_uncertain") from exc
+    token(params["review"])
+    if not re.fullmatch(r"[0-9a-f]{64}", params["fingerprint"]):
+        raise ProtocolError("invalid_submission")
+    return result or {"phase": "unobserved"}
+
+
 def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
     """Serialize each durable identity. Never retry an uncertain backend call."""
-    if params.keys() != {"review", "fingerprint", "key"}:
-        raise ProtocolError("invalid_submission")
-    key = params["key"]
-    if not isinstance(key, str) or not 1 <= len(key) <= 128:
-        raise ProtocolError("invalid_key")
-    directory = root / "intents" / fingerprint(key)
-    path = directory / "intent.json"
-    with submission_lock(directory):
-        if path.exists():
-            intent = json.loads(path.read_text())
-            if intent["request"] != params:
-                raise ProtocolError("key_conflict")
-            if "job_id" not in intent:
-                raise ProtocolError("submission_uncertain")
-            return {"job": intent["job_id"], "phase": intent["phase"]}
+    path = _intent(root, params)
+    with submission_lock(path.parent):
+        previous = _recorded(path, params)
+        if previous is not None:
+            return previous
         source = root / "reviews" / f"{token(params['review'])}.json"
         if not source.is_file():
             raise ProtocolError("unknown_review")

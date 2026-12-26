@@ -1502,7 +1502,15 @@ stay running. The Python entry point for individual calls is
    executable commands and secrets. Report unsupported inputs explicitly.
 4. Show the returned snapshot for review. Send `submit` with precisely the
    returned `review` and `fingerprint` plus a fresh durable `key`. Persist these
-   before sending. Reconcile a lost reply by repeating the identical request.
+   before sending. If the bridge advertises `lookup`, send that method with
+   the identical three fields to reconcile a lost reply without launching
+   work. It returns the recorded job ID and submission phase, even after a
+   producer upgrade. `phase=unobserved` means no intent was observed at
+   lookup time. An in-flight request may still arrive. Keep cancellation
+   pending and recheck. A conflicting identity returns `key_conflict`.
+   A locked or incomplete intent returns `submission_uncertain`.
+   Only repeat `submit` when execution is still desired. Replaying a
+   request that never reached the host can launch a job.
    A prepared job ID can be queried even if dispatch acknowledgement was lost.
    An uncertain intent without an ID requires operator reconciliation. Never
    create a new key to work around uncertainty. A stale draft needs fresh review.
