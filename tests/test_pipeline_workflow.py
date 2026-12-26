@@ -354,6 +354,10 @@ def table_fixture(tmp_path, monkeypatch, *, fail=False, pause=False):
     module = tmp_path / "modules/synthetic_tables.py"
     module.write_text(
         TOY.replace("copy.txt", "copy.csv")
+        .replace(
+            "paths={'copy':out}",
+            "paths={'copy':out},extra={'artifact_sha256':{'copy':__import__('hashlib').sha256(out.read_bytes()).hexdigest()}}",
+        )
         .replace("    source: Path", "    source: Path\n    output: Path | None = None")
         .replace("out=Path(job.run_directory)", "out=self.config.output or Path(job.run_directory)")
         .replace("ArtifactKind.FILE,'copy')", "ArtifactKind.FILE,'copy',config_field='output')")
@@ -645,6 +649,15 @@ def test_concurrent_shards_use_distinct_gzip_staging(tmp_path, monkeypatch):
     parent = workflow.submit(local_async=False)
     result = load_result_for_job(parent)
     assert result.status == JobStatus.COMPLETED, result.to_dict()
+    from caddforge.core.filesystem import file_sha256
+
+    journal = json.loads((parent.run_directory / "pipeline-stages.json").read_text())
+    for index, path in enumerate(paths):
+        key = journal["split"]["shards"][str(index)]["job_id"]
+        child = get_job(key, registry_path=cfg.registry_path)
+        extra = load_result_for_job(child).extra
+        assert extra["artifact_sha256"]["copy"] == file_sha256(path)
+        assert extra["worker_artifact_sha256"]["copy"] != file_sha256(path)
     for path, expected in zip(paths, ["a,1", "b,2"], strict=True):
         with gzip.open(path, "rt") as data:
             assert data.read().splitlines() == ["id,rank", expected]

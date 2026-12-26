@@ -346,9 +346,18 @@ class DurablePipelineExecutor(PipelineExecutor):
         from caddforge.core.artifacts import output_checksums
 
         if "verify_output_collections" in job.metadata:
-            result.extra["committed_outputs"] = output_checksums(
-                result.paths, job.metadata["verify_output_collections"]
-            )
+            transformed = output_checksums(result.paths, job.metadata["verify_output_collections"])
+            original = result.extra["committed_outputs"]
+            for path in original.keys() & transformed.keys():
+                if original[path] != transformed[path]:
+                    raise ValueError("Scatter output changed during compression")
+            result.extra.setdefault("worker_outputs", original)
+            result.extra["committed_outputs"] = transformed
+            if supplied := result.extra.get("artifact_sha256"):
+                result.extra.setdefault("worker_artifact_sha256", supplied)
+                result.extra["artifact_sha256"] = {
+                    key: transformed[str(result.paths[key])] for key in supplied
+                }
         PipelineExecutor._persist_completed_result(job, result)
 
     def _finalize_gz_result(self, job: Job, result: Result, state: Any) -> None:
