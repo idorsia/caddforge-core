@@ -1,6 +1,6 @@
 # CADDForge Core
 
-Release candidate **0.27.0**. Toolbox bundle **0.29.0** pins Core **0.26.1**.
+Core **0.27.0**. Toolbox bundle **0.30.0** pins Core **0.27.0**.
 
 CADDForge Core provides the **shared abstractions, config models, and CLI** that all CADDForge
 plugin tools build on. It is intentionally lightweight and backend-agnostic so that tool-specific
@@ -1263,7 +1263,7 @@ that create their own graphs. Use normal status, logs, cancellation and reviewed
 resume helpers on the parent. Exports include verified descendants under one parent.
 
 Detached pipelines support built-in stages and legacy file or path scatter
-(unreleased). For example, use `filter.tabular` to select rows, bind its
+in this version. For example, use `filter.tabular` to select rows, bind its
 `filtered_table` output to a tool input and set `scatter: {by: source, chunk_size: 100, strategy: csv}`
 when the input maps to the `source` configuration field. The coordinator retains
 the split plan and checksums, submits local shards asynchronously before waiting,
@@ -1301,7 +1301,7 @@ reasons. Required pipeline outputs still fail if absent; their errors include th
 recorded reason. Optional outputs remain optional unless an explicit stage mapping
 requires them. This adds diagnostics without weakening artifact bindings.
 
-## Declared distributed execution (release candidate)
+## Declared distributed execution
 
 `BaseConfig.distribution` opts into independent work explicitly declared by the
 installed plugin's `SplitContract`. Existing input/output ports remain authoritative.
@@ -1331,7 +1331,7 @@ previous uncontracted pipeline reduction behavior. Distributed scatter leaves
 `strategy: auto`; the tool owns record parsing and scientific work-unit boundaries.
 
 
-### Slurm execution independence (release candidate)
+### Slurm execution independence
 
 Standalone distributed Slurm jobs submit all chunk arrays (or individual jobs)
 and an all-done collector before reporting submission success. The collector uses
@@ -1374,7 +1374,7 @@ submission phase is not acknowledgement of the complete Slurm graph; the operati
 exits after dispatch and never monitors scientific completion. Only acknowledged
 submissions have the submitting-machine independence guarantee.
 
-### Portable artifact contracts (unreleased)
+### Portable artifact contracts
 
 Core supplies optional `caddforge.host` metadata. Existing pipeline bindings,
 compression, selector syntax and `ArtifactRef` serialization are unchanged.
@@ -1411,7 +1411,7 @@ Retain all rows, including failures. Only rows with empty `blockers` are
 eligible for incorporation. Never infer identity from ordering or filenames.
 See `tests/test_host_artifacts.py` for producer fixtures.
 
-### Host catalog (unreleased, protocol 1.0)
+### Host catalog (protocol 1.0)
 
 `from caddforge.host import catalog` exposes `catalog()` as a JSON-compatible
 snapshot of installed tools. The same scan powers CLI discovery. Broken providers
@@ -1446,7 +1446,7 @@ ownership and ports. The descriptor fingerprint also covers resolved defaults,
 tool ID, provider version and issues. Re-evaluate available capabilities independently.
 The package version and GUI descriptor version do not select the protocol.
 
-### Readiness and local process preview (unreleased)
+### Readiness and local process preview
 
 In a trusted installation start `python -m caddforge.host` with separate stdin,
 stdout and stderr pipes. Use four unsigned big-endian bytes for the UTF-8 JSON
@@ -1481,7 +1481,7 @@ is performed. Each request probes afresh. A login process cannot attest worker
 readiness. Run the Python readiness function on the allocation with
 `on_allocated_worker=True` and observed capabilities for that worker.
 
-### Reviewed local jobs (unreleased)
+### Reviewed local jobs
 
 Launch a separate trusted environment per client workspace. Set
 `CADDFORGE_HOST_ROOT` to an absolute, owner-only directory (mode 0700).
@@ -1539,7 +1539,7 @@ basic descriptor. Each encoded Workbench description is limited to 1 MiB. Provid
 See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
 standard-library consumer, offline fixture wheels and a complete round trip.
 
-### Inspect an environment pack (unreleased)
+### Inspect an environment pack
 
 Run `caddforge inspect-env environment.tar.gz --package caddforge-md --package openmm`
 or call `caddforge.core.pack_info.inspect_env_pack(path, ["caddforge-md", "openmm"])`.
@@ -1557,7 +1557,7 @@ Conflicting records fail inspection. The report omits paths, channels and creden
 A package version alone cannot verify a runnable engine. Probe the allocated node
 for executables, drivers, accelerators, libraries, licences and external services.
 
-### Host v1 conformance for plugin authors (unreleased)
+### Host v1 conformance for plugin authors
 
 The Core wheel includes the frozen standard-library consumer from
 `tests/host_v1/client.py`. Its SHA-256 is pinned in the installed wheel tests.
@@ -1594,7 +1594,7 @@ Run the suite in the new environment, first without GUI and then with a compatib
 Workbench provider. The same client keeps its workspace as the interpreter and
 fixture distribution change.
 
-### Scoped Workbench editors (unreleased)
+### Scoped Workbench editors
 
 The workspace bridge advertises `editor`. Tools requiring a saved edit declare
 `editor.v1` in `HostSpec.setup.required`. A trusted Workbench provider describes
@@ -1633,7 +1633,7 @@ Document, state and draft each have a 1 MiB encoded JSON limit. Treat
 `editor_busy` as a reason to reload before retrying an edit. On a stale
 descriptor or input, recheck the installed producer and start a new draft.
 
-### Retained producer results (unreleased)
+### Retained producer results
 
 For input files that must come from a trusted earlier calculation, declare
 `HostSpec(retained_inputs={"model": (RetainedSource(tool="example/train",
