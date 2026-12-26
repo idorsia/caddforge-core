@@ -394,6 +394,14 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
                 "uncertain",
             }:
                 raise RuntimeError(f"Cannot verify a cancellable process handle for {job.id}")
+            # A worker may have published its outcome while the backend stopped it.
+            latest = Job.from_metadata_dict(json.loads(metadata.read_text()))
+            if latest.id != job.id or latest.run_directory != job.run_directory:
+                raise ExecutionUncertainError(f"Execution identity changed: {job.id}")
+            restore_handle(latest)
+            if latest.metadata.get("attempt_id") != job.metadata.get("attempt_id"):
+                raise ExecutionUncertainError(f"Execution attempt was superseded: {job.id}")
+            job = latest
             if already_finished(job):
                 continue
             if read_state(job):
