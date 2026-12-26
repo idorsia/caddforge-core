@@ -70,8 +70,9 @@ def prepare(
         raise ProtocolError("unknown_or_quarantined_tool")
     registration = registrations[key]
     tool = registration.tool
-    provider = service(root, tool)
-    descriptor = _describe(registration, features, provider)
+    resolution = service(root, tool)
+    descriptor = _describe(registration, features, resolution)
+    provider = resolution.provider if resolution else None
     if descriptor["descriptor_fingerprint"] != params.get("descriptor"):
         raise ProtocolError("stale_descriptor")
     if descriptor["blockers"]["execution" if execute else "setup"]:
