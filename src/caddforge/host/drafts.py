@@ -19,6 +19,7 @@ from .assets import Assets, ProtocolError
 from .bindings import Item, validate_bindings
 from .catalog import _describe, fingerprint
 from .readiness import readiness
+from .services import SetupService, service
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Draft:
     tool: ToolSpec
     config: BaseConfig
     snapshot: dict[str, Any]
+    provider: SetupService | None
 
 
 def _paths(value: Any) -> set[Path]:
@@ -58,7 +60,8 @@ def prepare(
         raise ProtocolError("unknown_or_quarantined_tool")
     registration = registrations[key]
     tool = registration.tool
-    descriptor = _describe(registration, features)
+    provider = service(root, tool)
+    descriptor = _describe(registration, features, provider)
     if descriptor["descriptor_fingerprint"] != params.get("descriptor"):
         raise ProtocolError("stale_descriptor")
     if descriptor["blockers"]["execution" if execute else "setup"]:
@@ -110,7 +113,12 @@ def prepare(
     except ValueError as exc:
         raise ProtocolError("invalid_binding") from exc
     policy = BaseConfig(job_name="host", registry_path=root / "registry.sqlite")
-    config = tool.config_cls.model_validate({**data, **policy.model_dump()})
+    payload = {**data, **policy.model_dump()}
+    details = {}
+    if provider:
+        config, details = provider.validate(payload)
+    else:
+        config = tool.config_cls.model_validate(payload)
     if any(getattr(config, k) != v for k, v in policy) or _paths(config) - allowed - {
         policy.registry_path
     }:
@@ -122,7 +130,8 @@ def prepare(
         "inputs": evidence,
         "settings": normalized,
         "compute": "local",
+        "workbench": details,
         "readiness": reports,
         "config_fingerprint": fingerprint(config.model_dump(mode="json")),
     }
-    return Draft(tool, config, snapshot)
+    return Draft(tool, config, snapshot, provider)

@@ -14,6 +14,7 @@ from caddforge.core.filesystem import atomic_write_json, file_sha256
 from caddforge.core.job import Job
 from caddforge.core.job_control import cancel_workflow_job
 from caddforge.core.job_logs import iter_job_log_sources
+from caddforge.core.lifecycle import JobPreparationError
 from caddforge.core.status_refresh import get_refreshed_job
 
 from .assets import Assets, ProtocolError, page, token
@@ -69,20 +70,27 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
                 raise ProtocolError("invalid_job_root")
             job.metadata["host_review"] = params["review"]
             job.metadata["section"] = draft.tool.section
+            if draft.provider:
+                draft.provider.prepared(draft.config, job, draft.snapshot["workbench"])
             intent.update(job_id=job.id, phase="prepared")
             atomic_write_json(path, intent)
 
-        job = submit_workflow(
-            workflow,
-            draft.config,
-            backend_name="local",
-            runs_root=root / "runs",
-            registry_path=root / "registry.sqlite",
-            submission_cwd=root,
-            local_async=True,
-            prepared_job_callback=prepared,
-            input_ports=getattr(draft.tool.plugin, "input_ports", ()),
-        )
+        try:
+            job = submit_workflow(
+                workflow,
+                draft.config,
+                backend_name="local",
+                runs_root=root / "runs",
+                registry_path=root / "registry.sqlite",
+                submission_cwd=root,
+                local_async=True,
+                prepared_job_callback=prepared,
+                input_ports=getattr(draft.tool.plugin, "input_ports", ()),
+            )
+        except JobPreparationError as exc:
+            intent.update(phase="preparation_failed", job_id=exc.job.id)
+            atomic_write_json(path, intent)
+            return {"job": exc.job.id, "phase": intent["phase"]}
         intent.update(phase="submitted")
         atomic_write_json(path, intent)
         return {"job": job.id, "phase": intent["phase"]}
@@ -94,6 +102,8 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError("no_committed_result")
     key = token(job.metadata["host_review"])
     snapshot = json.loads((root / "reviews" / f"{key}.json").read_text())["snapshot"]
+    if snapshot["descriptor"]["blockers"]["results"]:
+        raise ProtocolError("result_integration_blocked")
     offset, limit = page(params)
     entries = [("metric", name) for name in sorted(result.metrics)]
     declared = {port["result_path_key"] for port in snapshot["descriptor"]["outputs"]}
@@ -140,7 +150,7 @@ def job_action(root: Path, method: str, params: dict[str, Any]) -> dict[str, Any
         or not Path(job.run_directory).resolve().is_relative_to(root / "runs")
     ):
         raise ProtocolError("unknown_job")
-    if method == "cancel":
+    if method == "cancel" and job.status not in TERMINAL:
         cancel_workflow_job(job, BaseConfig(registry_path=registry))
     if method == "results":
         return _results(root, job, params)

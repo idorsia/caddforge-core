@@ -68,6 +68,8 @@ class Assets:
         """Append a bounded chunk at an exact offset, verifying final digest."""
         key = token(params["upload"]) if "upload" in params else uuid4().hex
         directory = self.root / "pending" / key
+        if "upload" in params and not (directory / "content").is_file():
+            raise ProtocolError("unknown_upload")
         try:
             data = base64.b64decode(params["data"], validate=True)
         except (KeyError, TypeError, ValueError) as exc:
@@ -85,7 +87,7 @@ class Assets:
             path.unlink()
             return record
 
-    def resolve(self, key: str) -> tuple[Path, dict[str, Any]]:
+    def resolve(self, key: str, *, verify: bool = True) -> tuple[Path, dict[str, Any]]:
         """Reconfirm identity before using an asset in a draft."""
         directory = self.root / token(key)
         manifest = directory / "manifest.json"
@@ -93,14 +95,14 @@ class Assets:
             raise ProtocolError("unknown_asset")
         record = json.loads(manifest.read_text())
         path = directory / ("data" + record["suffix"])
-        if not path.is_file() or file_sha256(path) != record["sha256"]:
+        if not path.is_file() or (verify and file_sha256(path) != record["sha256"]):
             raise ProtocolError("stale_asset")
         return path, record
 
     def download(self, params: dict[str, Any]) -> dict[str, Any]:
         """Clients verify the full checksum after assembling all chunks."""
         offset, limit = page(params, 1024 * 1024)
-        path, record = self.resolve(params.get("handle"))
+        path, record = self.resolve(params.get("handle"), verify=False)
         with path.open("rb") as stream:
             stream.seek(offset)
             data = stream.read(limit)

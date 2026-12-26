@@ -75,7 +75,7 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
             "max_frame": MAX_FRAME,
         }
     if method == "catalog":
-        return catalog(available=features)
+        return catalog(available=features, root=root)
     if method == "readiness":
         key = params.get("tool")
         target = params.get("target")
@@ -179,6 +179,8 @@ def serve(reader: BinaryIO, writer: BinaryIO) -> None:
         except (Exception, SystemExit):
             logging.getLogger(__name__).exception("Host operation failed")
             response = _encode({"id": request_id, "error": "operation_failed"})
+        if len(response) > MAX_FRAME:
+            response = _encode({"id": request_id, "error": "response_too_large"})
         writer.write(struct.pack(">I", len(response)) + response)
         writer.flush()
         if shutdown:
