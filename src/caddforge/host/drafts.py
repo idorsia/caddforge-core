@@ -17,6 +17,7 @@ from pydantic_core import PydanticCustomError
 from caddforge.config import BaseConfig
 from caddforge.core.filesystem import file_sha256
 from caddforge.core.tool import ToolSpec
+from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import scan_tools
 
 from .assets import Assets, ProtocolError, issued_result
@@ -98,9 +99,21 @@ def prepare(
     allowed = set()
     items: dict[str, list[Item]] = {}
     evidence = {}
+    leaves: dict[str, tuple[list[str], Path]] = {}
     for name, handles in bindings.items():
         port = ports[name]
         binding = port.semantics.binding
+        nested = binding == "selector"
+        if nested:
+            parts = selector_parts(port.runtime_selector)
+            if (
+                len(parts) < 2
+                or any(part.endswith("[]") for part in parts)
+                or not isinstance(handles, list)
+                or len(handles) != 1
+            ):
+                raise ProtocolError("invalid_binding")
+            binding = "file"
         if binding not in ("file", "files", "value", "values") or port.config_field in data:
             raise ProtocolError("provider_binding_required")
         if not isinstance(handles, list) or not handles:
@@ -152,7 +165,15 @@ def prepare(
             evidence[name].append({**source, "item": item.model_dump(mode="json")})
             bound.append(value)
             items[name].append(item)
-        data[port.config_field] = bound if binding in ("files", "values") else bound[0]
+        if nested:
+            leaves[port.config_field] = (parts, bound[0])
+            node = data
+            for part in parts[:-1]:
+                node[part] = {}
+                node = node[part]
+            node[parts[-1]] = bound[0]
+        else:
+            data[port.config_field] = bound if binding in ("files", "values") else bound[0]
     try:
         validate_bindings(tuple(ports.values()), items)
     except ValueError as exc:
@@ -166,7 +187,16 @@ def prepare(
         config = tool.config_cls.model_validate(payload)
     for port in ports.values():
         field = port.config_field
-        if field in data and getattr(config, field) != data[field]:
+        if field in leaves:
+            path, expected = leaves[field]
+            observed = config
+            for key in path:
+                if not isinstance(observed, BaseModel) or key not in type(observed).model_fields:
+                    raise ProtocolError("changed_input_binding")
+                observed = getattr(observed, key)
+            if not isinstance(observed, Path) or observed != expected:
+                raise ProtocolError("changed_input_binding")
+        elif field in data and getattr(config, field) != data[field]:
             raise ProtocolError("changed_input_binding")
     scientific = {name: value for name, value in config if name not in BaseConfig.model_fields}
     if any(getattr(config, k) != v for k, v in policy) or _paths(scientific) - allowed:

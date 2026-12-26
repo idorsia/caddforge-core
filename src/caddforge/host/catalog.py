@@ -92,7 +92,11 @@ def _describe(
     fields = model.model_fields
     bound = {port.config_field for port in inputs}
     if spec and spec.retained_inputs:
-        files = {p.name for p in inputs if p.semantics and p.semantics.binding in ("file", "files")}
+        files = {
+            p.name
+            for p in inputs
+            if p.semantics and p.semantics.binding in ("file", "files", "selector")
+        }
         ambiguous = any(
             sum(other.config_field == port.config_field for other in inputs) != 1
             for port in inputs
@@ -105,7 +109,8 @@ def _describe(
         ):
             issues.append("invalid_retained_inputs")
     destinations = {
-        port.config_field for port in (*getattr(plugin, "output_ports", ()), *outputs)
+        port.config_field
+        for port in (*getattr(plugin, "output_ports", ()), *outputs)
         if port.config_field
     }
     managed = set(BaseConfig.model_fields)
@@ -128,7 +133,19 @@ def _describe(
         issues.append("unsupported_validation_alias")
     for port in inputs:
         if port.runtime_selector:
-            if selector_parts(port.runtime_selector)[0].removesuffix("[]") != port.config_field:
+            parts = selector_parts(port.runtime_selector)
+            if (
+                port.semantics
+                and port.semantics.binding == "selector"
+                and (
+                    len(parts) < 2
+                    or any(part.endswith("[]") for part in parts)
+                    or port.semantics.items.maximum != 1
+                    or sum(other.config_field == port.config_field for other in inputs) != 1
+                )
+            ):
+                issues.append("unsupported_selector")
+            if parts[0].removesuffix("[]") != port.config_field:
                 issues.append("invalid_selector")
         elif port.semantics and port.semantics.binding == "selector":
             issues.append("missing_selector")

@@ -1658,3 +1658,12 @@ mapping each bound file port name to its list of reviewed digests in binding
 order. Inline values are omitted. For opaque models, check the exact bytes
 against the reviewed digest **before** deserializing. Fail closed on missing
 or inconsistent evidence. A checksum cannot make untrusted uploads safe.
+
+For one nested batch file, declare a single input port with
+`config_field="exclusion"`, `runtime_selector="exclusion.path"` and
+`InputSemantics("exclusion", ("smi",), binding="selector")`. Bind a
+one-element list of issued file handles to its port name. The top-level
+field belongs to that input. Sibling settings use producer defaults.
+Core validates the nested Pydantic models and checks the resulting Path
+against the reviewed asset. This process binding excludes collection
+selectors, shared top-level fields and arbitrary client-provided paths.

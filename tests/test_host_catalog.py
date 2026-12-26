@@ -157,6 +157,20 @@ def test_unusable_contracts_remain_discoverable(
     assert "missing_selector" in blockers()["setup"]
     monkeypatch.setattr(
         provider.Example,
+        "input_ports",
+        (
+            InputPort(
+                "s",
+                "file",
+                "source",
+                runtime_selector="source[].path",
+                semantics=InputSemantics("table", ("csv",), binding="selector"),
+            ),
+        ),
+    )
+    assert "unsupported_selector" in blockers()["execution"]
+    monkeypatch.setattr(
+        provider.Example,
         "output_ports",
         (
             OutputPort(
@@ -228,8 +242,9 @@ def test_host_outputs_leave_pipeline_aliases_unchanged(tmp_path, monkeypatch):
     install(tmp_path, monkeypatch, ["Example"])
     import unknown_provider as provider
 
-    public = OutputPort("model", "file", "fitted", semantics=OutputSemantics(
-        "trained model", "binary", "artifact"))
+    public = OutputPort(
+        "model", "file", "fitted", semantics=OutputSemantics("trained model", "binary", "artifact")
+    )
     private = OutputPort("log", "file", "log")
     monkeypatch.setattr(provider.Example, "output_ports", (private,), raising=False)
     monkeypatch.setattr(provider.Example, "host_output_ports", (public,), raising=False)
