@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -76,6 +77,9 @@ def lookup(root: Path, params: dict[str, Any]) -> dict[str, Any]:
         result = None
     except OSError as exc:
         raise ProtocolError("submission_uncertain") from exc
+    token(params["review"])
+    if not re.fullmatch(r"[0-9a-f]{64}", params["fingerprint"]):
+        raise ProtocolError("invalid_submission")
     return result or {"phase": "unobserved"}
 
 

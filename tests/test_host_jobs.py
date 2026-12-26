@@ -298,6 +298,11 @@ def test_cancel_and_lost_acknowledgement(tmp_path: Path) -> None:
     request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "retry"}
     assert "lookup" in client.call("hello", protocol=[1, 0])["capabilities"]
     assert client.request("lookup", key="retry")["error"] == "invalid_submission"
+    assert client.request("lookup", **dict(request, review="bad"))["error"] == "invalid_handle"
+    assert (
+        client.request("lookup", **dict(request, fingerprint="bad"))["error"]
+        == "invalid_submission"
+    )
     assert client.call("lookup", **request) == {"phase": "unobserved"}
     assert not (root / "intents").exists() and not (root / "runs").exists()
     job = client.call("submit", **request)["job"]
