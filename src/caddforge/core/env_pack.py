@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator, TextIO
 
+from .filesystem import copy_verified
+
 EmitFn = Callable[[str], None]
 FinishProgressFn = Callable[[], None]
 
@@ -90,13 +92,20 @@ def create_env_pack(
     env_prefix: Path | None = None,
     force: bool = False,
     ignore_missing_files: bool = False,
+    threads: int = 1,
     conda_pack_executable: str = "conda-pack",
     emit: EmitFn = print,
     emit_progress: EmitFn | None = None,
     finish_progress: FinishProgressFn | None = None,
 ) -> EnvPackResult:
-    """Create and publish a conda-pack archive and SHA-256 sidecar."""
+    """Create and publish a conda-pack archive and SHA-256 sidecar.
+
+    ``threads`` is forwarded to conda-pack's ``--n-threads`` for parallel
+    compression; the default keeps conda-pack's single-threaded behaviour.
+    """
     started = time.monotonic()
+    if threads < 1:
+        raise ValueError("--threads must be at least 1")
     output_path = output_path.expanduser().resolve()
     if not output_path.name.endswith(".tar.gz"):
         raise ValueError("--output must end in .tar.gz")
@@ -137,6 +146,7 @@ def create_env_pack(
         env_name=env_name,
         env_prefix=env_prefix,
         ignore_missing_files=ignore_missing_files,
+        threads=threads,
         emit=emit,
         emit_progress=emit_progress,
         finish_progress=finish_progress,
@@ -154,6 +164,7 @@ def _build_and_publish(
     env_name: str | None,
     env_prefix: Path | None,
     ignore_missing_files: bool,
+    threads: int,
     emit: EmitFn,
     emit_progress: EmitFn | None,
     finish_progress: FinishProgressFn | None,
@@ -162,6 +173,8 @@ def _build_and_publish(
     """Build temporary artifacts and publish them after both are complete."""
     temp_archive = _temporary_path(output_path, suffix=".tar.gz")
     temp_sidecar = _temporary_path(sidecar_path, suffix=".sha256")
+    local_dir = Path(tempfile.mkdtemp(prefix="caddforge-pack-"))
+    local_archive = local_dir / output_path.name
     command = [executable]
     if env_name:
         command.extend(["--name", env_name])
@@ -169,21 +182,29 @@ def _build_and_publish(
         command.extend(["--prefix", str(env_prefix.expanduser().resolve())])
     if ignore_missing_files:
         command.append("--ignore-missing-files")
-    command.extend(["--output", str(temp_archive)])
+    if threads != 1:
+        command.extend(["--n-threads", str(threads)])
+    command.extend(["--output", str(local_archive)])
 
     try:
         emit(f"[{_timestamp()}] Starting conda-pack.")
+        # conda-pack chmods temporary files and moves its result with metadata
+        # preservation; CIFS/SMB destinations reject both. Build in a private
+        # local directory under TMPDIR and publish the bytes with a verified copy.
         _run_streaming(
             command,
             emit=emit,
             emit_progress=emit_progress,
             finish_progress=finish_progress,
-            progress_path=temp_archive,
+            progress_path=local_archive,
         )
-        if not temp_archive.is_file():
+        if not local_archive.is_file():
             raise RuntimeError("conda-pack completed without creating the requested archive")
         emit(f"[{_timestamp()}] conda-pack completed; computing SHA-256.")
-        digest = _hash_file_with_progress(temp_archive, emit=emit)
+        digest = _hash_file_with_progress(local_archive, emit=emit)
+        emit(f"[{_timestamp()}] Copying archive to {output_path.parent}.")
+        copy_verified(local_archive, temp_archive)
+        shutil.rmtree(local_dir, ignore_errors=True)
         temp_sidecar.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8")
         emit(f"[{_timestamp()}] Waiting for packaging lock: {lock_path}")
         with lock_path.open("a+", encoding="utf-8") as lock_handle:
@@ -213,6 +234,7 @@ def _build_and_publish(
     finally:
         temp_archive.unlink(missing_ok=True)
         temp_sidecar.unlink(missing_ok=True)
+        shutil.rmtree(local_dir, ignore_errors=True)
 
     elapsed = time.monotonic() - started
     size_bytes = output_path.stat().st_size

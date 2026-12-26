@@ -454,6 +454,24 @@ def test_workflow_can_opt_into_durable_deferred_slurm_submission(tmp_path, monke
     assert job.metadata["deferred"]
 
 
+def test_completed_graph_does_not_start_new_children(tmp_path):
+    cfg = BaseConfig(registry_path=tmp_path / "registry.sqlite", backend="local")
+    root = Job(id="parent", tool_name="dummy", backend="local", run_directory=tmp_path / "parent")
+    original = Job(id="original", tool_name="dummy", run_directory=Path(root.run_directory) / "original")
+    added = Job(id="missing", tool_name="dummy", run_directory=Path(root.run_directory) / "missing")
+    run = DummyRun(False)
+    first = Task(original, cfg, run)
+    submit_task_graph(root, [first], Task(root, cfg, DummyReduce([original]), (original,)))
+    old_child = read_task_result(original).extra["execution_attempt"]
+    old_parent = read_task_result(root).extra["execution_attempt"]
+    finalizer = Task(root, cfg, DummyReduce([original, added]), (original, added))
+    submit_task_graph(root, [first, Task(added, cfg, run)], finalizer)
+    assert read_task_result(root).extra["execution_attempt"] == old_parent
+    assert read_task_result(original).extra["execution_attempt"] == old_child
+    assert read_task_result(added) is None
+    assert not Path(added.run_directory).exists()
+
+
 @pytest.mark.parametrize("outcome", [JobStatus.CANCELLED, JobStatus.COMPLETED, JobStatus.FAILED])
 def test_graph_cancel_during_terminal_publication(tmp_path, monkeypatch, outcome):
     """A worker has written terminal metadata but has not yet updated SQLite."""
@@ -529,3 +547,39 @@ def test_graph_cancel_rechecks_attempt_after_backend(tmp_path, monkeypatch, outc
         assert stale.status == get_job(parent.id, registry_path=registry).status == outcome
         assert read_state(parent)["phase"] == "publishing"
     assert Job.from_metadata_dict(json.loads(metadata.read_text())).status == parent.status
+
+
+@pytest.mark.parametrize("override", [None, 3])
+def test_bulk_profile_keeps_registry_and_effective_nodes(tmp_path, monkeypatch, override):
+    from caddforge.core.execution import BackendOptions
+    from dataclasses import replace
+
+    root, tasks, final = graph(tmp_path, backend="slurm")
+    tasks = [replace(t, dependencies=()) for t in tasks]
+    profiles = []
+
+    class Backend(SlurmBackend):
+        def submit_bulk(self, entries, **kwargs):
+            handles = {}
+            for i, (job, runner) in enumerate(entries):
+                assert runner.slurm_nodes == (override or 2)
+                save_handle(job, slurm_job_id=str(i+1))
+                handles[job.id] = SlurmJobHandle(job.id, str(i+1))
+            return handles
+
+        def submit(self, job, run):
+            assert job.id == root.id
+            assert run.slurm_nodes == override
+            save_handle(job, slurm_job_id="5")
+            return SlurmJobHandle(job.id, "5")
+
+    def build(name, config, **kwargs):
+        profiles.append((config.registry_path, config.slurm_nodes))
+        return Backend()
+
+    monkeypatch.setattr("caddforge.core.task_graph.build_backend", build)
+    bulk = BaseConfig(slurm_nodes=2, backend="slurm")
+    submit_task_graph(root, tasks, final, backend_options=BackendOptions(slurm_nodes=override),
+                      bulk_config=bulk, bulk_options={})
+    assert all(registry == final.config.registry_path for registry, _ in profiles)
+    assert profiles[-2:] == [(final.config.registry_path, 2), (final.config.registry_path, final.config.slurm_nodes)]
