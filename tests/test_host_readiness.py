@@ -37,7 +37,13 @@ def test_target_and_capability_isolation() -> None:
     assert Readiness.model_validate_json(report.model_dump_json()) == report
     assert readiness(plan, "local").status == "ready"
     assert readiness(plan, "allocated").reason == "worker_unavailable"
-    assert readiness(plan, "allocated", on_allocated_worker=True).status == "blocked"
+    assert readiness(plan, "allocated", on_allocated_worker=True).status == "unknown"
+    assert (
+        readiness(
+            plan, "allocated", on_allocated_worker=True, capabilities=frozenset({"hardware:gpu"})
+        ).status
+        == "ready"
+    )
     assert readiness(None, "local").status == "unknown"
 
 
@@ -94,3 +100,59 @@ def test_timeout_is_local_to_one_check(monkeypatch: pytest.MonkeyPatch) -> None:
     result = readiness(Requirements(local=(item,), planning=()), "local")
     assert result.status == "unknown" and result.checks[0].status == "timeout"
     assert readiness(Requirements(local=()), "local").status == "ready"
+
+
+@pytest.mark.parametrize("version", ["", "Version: invalid"])
+def test_malformed_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    info = tmp_path / "badprobe-1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Name: badprobe\n{version}\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    plan = Requirements(local=(Requirement(kind="package", name="badprobe", remedy="Reinstall"),))
+    assert readiness(plan, "local").status == "unknown"
+
+
+def test_incomplete_version_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "bin")
+    Path("bin").mkdir()
+    engine = Path("bin/engine")
+    check = Requirement(
+        kind="executable",
+        name="engine",
+        versions=">=21",
+        version_pattern=r"engine (\d+)",
+        remedy="Check engine",
+    )
+    for prefix, status in [("", "ready"), ("engine 17 " + "x" * 66000, "unknown")]:
+        engine.write_text(f"#!/bin/sh\necho '{prefix}engine 21'\n")
+        engine.chmod(0o700)
+        assert readiness(Requirements(local=(check,)), "local").status == status
+
+
+def test_timeout_stops_descendants(tmp_path: Path) -> None:
+    import time
+
+    started = tmp_path / "started"
+    leaked = tmp_path / "leaked"
+    script = f"""
+import os,signal,time
+if os.fork()==0:
+    signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    open({str(started)!r},"w").close()
+    time.sleep(1.2)
+    open({str(leaked)!r},"w").close()
+else:
+    time.sleep(20)
+"""
+    check = Requirement(
+        kind="executable",
+        name=Path(sys.executable).name,
+        arguments=("-c", script),
+        timeout_seconds=0.8,
+        remedy="Inspect probe",
+    )
+    assert readiness(Requirements(local=(check,)), "local").checks[0].status == "timeout"
+    assert started.exists()
+    time.sleep(0.7)
+    assert not leaked.exists()

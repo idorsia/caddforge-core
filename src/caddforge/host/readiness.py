@@ -97,13 +97,17 @@ def _binary(requirement: Requirement) -> tuple[str, str | None]:
     with TemporaryDirectory(prefix="caddforge-check-") as directory:
         root = Path(directory)
         result = run_streaming(
-            [executable, *requirement.arguments],
+            [str(Path(executable).absolute()), *requirement.arguments],
             cwd=root,
             stdout_path=root / "stdout",
             stderr_path=root / "stderr",
             timeout=requirement.timeout_seconds,
             kill_process_group_on_timeout=True,
         )
+        if requirement.version_pattern and any(
+            (root / stream).stat().st_size > 65536 for stream in ("stdout", "stderr")
+        ):
+            return "unknown", None
     if result.returncode:
         return "failed", None
     # Do not expose stdout, local paths or environment variables in the protocol.
@@ -121,7 +125,11 @@ def _observe(requirement: Requirement, capabilities: frozenset[str]) -> Observat
     status = "ready"
     try:
         if kind == "package":
-            observed = metadata.version(requirement.name)
+            version = metadata.metadata(requirement.name).get("Version")
+            if not version:
+                status = "unknown"
+            else:
+                observed = str(Version(version))
         elif kind == "python":
             observed = platform.python_version()
         elif kind == "executable":
@@ -131,7 +139,7 @@ def _observe(requirement: Requirement, capabilities: frozenset[str]) -> Observat
             if observed != requirement.name:
                 status = "incompatible"
         elif f"{kind}:{requirement.name}" not in capabilities:
-            status = "missing"
+            status = "unknown" if kind == "hardware" else "missing"
         if status == "ready" and requirement.versions:
             if not observed:
                 status = "unknown"
