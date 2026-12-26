@@ -116,6 +116,12 @@ def persist_result(job: Job, result: Result, *, registry_path: Path | None = Non
     if job.metadata.get("attempt_id"):
         result.extra["execution_attempt"] = job.metadata["attempt_id"]
         set_phase(job, "publishing")
+    if result.status == JobStatus.COMPLETED and "verify_output_collections" in job.metadata:
+        from .artifacts import output_checksums
+
+        result.extra["committed_outputs"] = output_checksums(
+            result.paths, job.metadata["verify_output_collections"]
+        )
     result.paths.setdefault("result_record", root / "results" / "result_record.json")
     result.save(root / "results" / "result_record.json")
     result.save(root / "results" / "results.json")

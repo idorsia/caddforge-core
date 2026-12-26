@@ -169,3 +169,18 @@ def iter_manifest_paths(path: Path, column: str) -> Iterator[Path]:
             if value:
                 candidate = Path(value)
                 yield candidate if candidate.is_absolute() else (path.parent / candidate).resolve()
+
+
+def output_checksums(paths: dict[str, Path], collections: dict[str, str]) -> dict[str, str]:
+    """Verify file outputs and explicit collection members before publication."""
+    from .filesystem import file_sha256
+
+    files = {}
+    for name, path in paths.items():
+        if name == "result_record" or path.is_dir():
+            continue
+        files[str(path)] = file_sha256(path)
+        if column := collections.get(name):
+            for member in iter_manifest_paths(path, column):
+                files[str(member)] = file_sha256(member)
+    return files

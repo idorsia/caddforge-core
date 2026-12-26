@@ -165,6 +165,8 @@ def materialize_uncompressed(path: str | os.PathLike[str]) -> Iterator[Path]:
 def finalize_output(
     produced_path: str | os.PathLike[str],
     requested_path: str | os.PathLike[str],
+    *,
+    retain_source: bool = False,
 ) -> Path:
     """Place a tool-produced file at ``requested_path``, gzipping if requested.
 
@@ -175,7 +177,8 @@ def finalize_output(
       against double-compression, already-gzipped data is copied unchanged.
 
     Existing destinations remain intact if copying or compression fails. The
-    produced and requested paths may refer to the same file.
+    produced and requested paths may refer to the same file. Set retain_source
+    when the original remains authoritative until a separate record commits.
 
     Returns the final output path.
     """
@@ -215,7 +218,7 @@ def finalize_output(
             pass
         raise
 
-    if produced_resolved != requested_resolved:
+    if not retain_source and produced_resolved != requested_resolved:
         try:
             produced.unlink()
         except OSError:
