@@ -31,6 +31,14 @@ class Capabilities(BaseModel):
     optional: tuple[Name, ...] = ()
 
 
+class RetainedSource(BaseModel):
+    """Allow an exact installed producer and committed result path key."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    tool: Name = Field(pattern=r"^[^/\s]+/[^/\s]+$")
+    result_path_key: Name
+
+
 class HostSpec(BaseModel):
     """Explicit producer opt-in. Only listed method fields are client-editable."""
 
@@ -40,6 +48,7 @@ class HostSpec(BaseModel):
     operation: Literal["batch", "session", "coordinator"] = "batch"
     requirements: Requirements | None = None
     editable: tuple[Name, ...] = ()
+    retained_inputs: dict[Name, tuple[RetainedSource, ...]] = Field(default_factory=dict)
     setup: Capabilities | None = None
     execution: Capabilities | None = None
     results: Capabilities | None = None
@@ -77,6 +86,10 @@ def _describe(
         raise ValueError("Invalid contract")
     fields = model.model_fields
     bound = {port.config_field for port in inputs}
+    if spec and spec.retained_inputs:
+        files = {p.name for p in inputs if p.semantics and p.semantics.binding in ("file", "files")}
+        if spec.retained_inputs.keys() - files or not all(spec.retained_inputs.values()):
+            issues.append("invalid_retained_inputs")
     destinations = {port.config_field for port in outputs if port.config_field}
     managed = set(BaseConfig.model_fields)
     editable = set(spec.editable) if spec else set()

@@ -44,7 +44,9 @@ class Assets:
     def __init__(self, root: Path):
         self.root = root / "assets"
 
-    def publish(self, source: Path, suffix: str, expected: str) -> dict[str, Any]:
+    def publish(
+        self, source: Path, suffix: str, expected: str, *, producer: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         """Retain a verified independent copy, then publish its handle."""
         if not re.fullmatch(r"(?:\.[a-zA-Z0-9_-]{1,16}){0,2}", suffix):
             raise ProtocolError("invalid_suffix")
@@ -61,6 +63,8 @@ class Assets:
             "sha256": expected,
             "size": destination.stat().st_size,
         }
+        if producer is not None:
+            record["producer"] = producer
         atomic_write_json(directory / "manifest.json", record)
         return record
 

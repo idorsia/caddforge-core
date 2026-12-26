@@ -3,7 +3,7 @@
 from caddforge.core.port_semantics import Cardinality, Column, InputSemantics, OutputSemantics
 
 from .bindings import Item, validate_bindings
-from .catalog import Capabilities, HostSpec, catalog
+from .catalog import Capabilities, HostSpec, RetainedSource, catalog
 from .readiness import Readiness, Requirement, Requirements, readiness
 from .records import Association, Record, assess_records
 
@@ -18,6 +18,7 @@ __all__ = [
     "OutputSemantics",
     "Readiness",
     "Record",
+    "RetainedSource",
     "Requirement",
     "Requirements",
     "assess_records",

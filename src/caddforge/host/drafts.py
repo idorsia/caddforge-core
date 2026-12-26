@@ -114,6 +114,19 @@ def prepare(
         for index, handle in enumerate(handles):
             if binding in ("file", "files"):
                 value, manifest = assets.resolve(handle)
+                if name in spec.retained_inputs:
+                    source_info = manifest.get("producer")
+                    if (
+                        not isinstance(source_info, dict)
+                        or not source_info.get("job")
+                        or source_info.get("sha256") != manifest["sha256"]
+                        or not any(
+                            source_info.get("tool") == rule.tool
+                            and source_info.get("result_path_key") == rule.result_path_key
+                            for rule in spec.retained_inputs[name]
+                        )
+                    ):
+                        raise ProtocolError("retained_result_required")
                 allowed.add(value)
                 source = {"asset": manifest}
             else:
