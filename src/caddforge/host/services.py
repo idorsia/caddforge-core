@@ -77,7 +77,9 @@ def service(root: Path | None, tool: ToolSpec) -> ServiceResolution | None:
         description = to_jsonable_python(provider.describe())
         if not isinstance(description, dict):
             return ServiceResolution("invalid_provider", name, version)
-        json.dumps(description, allow_nan=False, sort_keys=True, ensure_ascii=False).encode()
+        encoded = json.dumps(description, allow_nan=False, sort_keys=True, separators=(",", ":"))
+        if len(encoded) > 1024 * 1024:
+            return ServiceResolution("description_failed", name, version)
     except (Exception, SystemExit):
         return ServiceResolution("description_failed", name, version)
     return ServiceResolution("ready", name, version, provider, description)

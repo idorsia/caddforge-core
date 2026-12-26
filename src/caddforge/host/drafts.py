@@ -147,7 +147,7 @@ def prepare(
     policy = BaseConfig(job_name="host", registry_path=root / "registry.sqlite")
     payload = {**deepcopy(data), **policy.model_dump()}
     details = {}
-    if provider:
+    if provider is not None:
         config, details = provider.validate(payload)
     else:
         config = tool.config_cls.model_validate(payload)

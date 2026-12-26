@@ -136,6 +136,7 @@ def _describe(
         "inputs": [asdict(port) for port in inputs],
         "outputs": [asdict(port) for port in outputs],
     }
+    available = available - {"workbench.v1"}
     if resolution:
         contract["workbench_provider"] = {
             "status": resolution.status,

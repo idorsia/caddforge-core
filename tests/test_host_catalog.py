@@ -197,3 +197,25 @@ def test_broken_metadata_and_unbound_required(
     assert not discover(json.dumps(blocked))
     tool = next(t for t in blocked["tools"] if t["id"] == "sample/novel")
     assert "unbound_required:unknown" in tool["blockers"]["setup"]
+
+
+def test_cannot_claim_unavailable_workbench(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from caddforge.host import Capabilities
+
+    install(tmp_path, monkeypatch, ["Example"])
+    import unknown_provider as provider
+
+    monkeypatch.setattr(
+        provider.Example,
+        "host_spec",
+        provider.Example.host_spec.model_copy(
+            update={"setup": Capabilities(required=("workbench.v1",))}
+        ),
+    )
+    view = catalog(available=frozenset({"workbench.v1", "review"}))
+    tool = next(t for t in view["tools"] if t["id"] == "sample/novel")
+    assert tool["workbench_provider"]["status"] == "workspace_required"
+    assert "missing:workbench.v1" in tool["blockers"]["setup"]
+    assert "setup_blocked" in tool["blockers"]["execution"]

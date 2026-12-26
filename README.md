@@ -1522,7 +1522,7 @@ operations. For opted-in tools, `workbench_provider` identifies the distribution
 and version when known. Its status is `ready`, `workspace_required`, `absent`,
 `ambiguous`, `invalid_metadata`, `discovery_failed`, `load_failed`,
 `invalid_provider` or `description_failed`. Optional failures preserve the
-basic descriptor. Provider changes invalidate previous review fingerprints.
+basic descriptor. Each encoded Workbench description is limited to 1 MiB. Provider changes invalidate previous review fingerprints.
 See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
 standard-library consumer, offline fixture wheels and a complete round trip.
 
