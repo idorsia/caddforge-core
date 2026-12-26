@@ -27,12 +27,16 @@ class ExecutionUncertainError(RuntimeError):
 
 
 @contextmanager
-def submission_lock(directory: Path, *, lock_name: str = ".execution.lock") -> Iterator[None]:
+def submission_lock(
+    directory: Path, *, lock_name: str = ".execution.lock", observe_only: bool = False
+) -> Iterator[None]:
     """Serialize submission/resume/cancellation without blocking a second client."""
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / lock_name).open("a") as handle:
+    if not observe_only:
+        directory.mkdir(parents=True, exist_ok=True)
+    with (directory / lock_name).open("rb" if observe_only else "a") as handle:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if observe_only else fcntl.LOCK_EX
+            fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ExecutionUncertainError(f"Submission already in progress: {directory}") from error
         try:

@@ -470,3 +470,80 @@ def test_completed_graph_does_not_start_new_children(tmp_path):
     assert read_task_result(original).extra["execution_attempt"] == old_child
     assert read_task_result(added) is None
     assert not Path(added.run_directory).exists()
+
+
+@pytest.mark.parametrize("outcome", [JobStatus.CANCELLED, JobStatus.COMPLETED, JobStatus.FAILED])
+def test_graph_cancel_during_terminal_publication(tmp_path, monkeypatch, outcome):
+    """A worker has written terminal metadata but has not yet updated SQLite."""
+    from caddforge.core import lifecycle
+    from caddforge.core.execution_state import begin_attempt
+    from caddforge.core.job_registry import get_job, record_job
+    from caddforge.core.task_graph import cancel_task_graph
+
+    parent, _, final = graph(tmp_path)
+    registry = final.config.registry_path
+    parent.run_directory.mkdir()
+    begin_attempt(parent)
+    parent.status = JobStatus.RUNNING
+    record_job(parent, registry_path=registry)
+    stale = get_job(parent.id, registry_path=registry)
+    observed = []
+
+    def pause_before_registry(job, *, registry_path):
+        assert get_job(job.id, registry_path=registry).status == JobStatus.RUNNING
+        cancel_task_graph(stale, final.config)
+        observed.append(get_job(job.id, registry_path=registry).status)
+        record_job(job, registry_path=registry_path)
+
+    monkeypatch.setattr(lifecycle, "record_job", pause_before_registry)
+    persist_result(parent, Result(parent.id, parent.tool_name, outcome), registry_path=registry)
+    assert observed == [outcome]
+    assert stale.status == outcome
+    assert read_task_result(parent).status == outcome
+
+
+@pytest.mark.parametrize("outcome", [JobStatus.COMPLETED, JobStatus.FAILED, None])
+def test_graph_cancel_rechecks_attempt_after_backend(tmp_path, monkeypatch, outcome):
+    """A worker finishes or another attempt takes over during backend cancellation."""
+    from caddforge.core import lifecycle, task_graph
+    from caddforge.core.execution_state import begin_attempt, read_state, ExecutionUncertainError
+    from caddforge.core.job_registry import get_job, record_job
+
+    parent, _, final = graph(tmp_path)
+    registry = final.config.registry_path
+    parent.run_directory.mkdir()
+    begin_attempt(parent)
+    parent.status = JobStatus.RUNNING
+    metadata = parent.run_directory / "metadata.json"
+    parent.save_metadata(metadata)
+    record_job(parent, registry_path=registry)
+    stale = get_job(parent.id, registry_path=registry)
+
+    def pause(*args, **kwargs):
+        raise InterruptedError
+
+    class Backend:
+        def restore_handle(self, job):
+            return job.id
+
+        def cancel_job(self, job):
+            if outcome is None:
+                parent.metadata.pop("attempt_id")
+                begin_attempt(parent)
+                parent.save_metadata(metadata)
+                return
+            with pytest.raises(InterruptedError):
+                persist_result(parent, Result(parent.id, parent.tool_name, outcome),
+                               registry_path=registry)
+
+    monkeypatch.setattr(task_graph, "build_backend", lambda *args: Backend())
+    monkeypatch.setattr(lifecycle, "record_job", pause)
+    if outcome is None:
+        with pytest.raises(ExecutionUncertainError, match="superseded"):
+            task_graph.cancel_task_graph(stale, final.config)
+        assert read_state(parent)["phase"] == "prepared"
+    else:
+        task_graph.cancel_task_graph(stale, final.config)
+        assert stale.status == get_job(parent.id, registry_path=registry).status == outcome
+        assert read_state(parent)["phase"] == "publishing"
+    assert Job.from_metadata_dict(json.loads(metadata.read_text())).status == parent.status

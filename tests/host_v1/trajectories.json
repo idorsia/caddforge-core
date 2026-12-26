@@ -1,0 +1,8 @@
+{
+  "semantics": {"role":"coordinates","format":"xtc","representation":"trajectory","topology_port":"top","unit":"nm","records_per_item":{"minimum":1,"maximum":null},"items":{"minimum":2,"maximum":2}},
+  "records": [
+    {"artifact":"a","position":1,"identity":"verified","source_ids":["s1"],"derived_id":"f1","topology":"t1","atom_mapping":"atoms1","frame_mapping":"frames1","time":0,"time_unit":"ps"},
+    {"artifact":"b","position":1,"identity":"verified","source_ids":["s2"],"derived_id":"f2","topology":"t2","atom_mapping":"atoms2","frame_mapping":"frames2"},
+    {"artifact":"b","position":2,"identity":"ambiguous","source_ids":["s2"],"derived_id":"f3","topology":"t2","atom_mapping":"atoms2","frame_mapping":"frames2"}
+  ]
+}

@@ -39,7 +39,9 @@ def iter_input_paths(config: BaseModel, input_ports: Iterable[InputPort]) -> Ite
                 yield path.resolve()
 
     for port in input_ports:
-        for address in _selector_addresses(config, port.runtime_selector or port.config_field):
+        for address in _selector_addresses(
+            config, port.runtime_selector or port.config_field, optional=not port.required
+        ):
             for path in files(_get_at_address(config, address)):
                 if path not in seen:
                     seen.add(path)
@@ -77,7 +79,8 @@ def _set_member(value: Any, name: str, replacement: Any) -> None:
         setattr(value, name, replacement)
 
 
-def _selector_addresses(root: Any, selector: str) -> list[tuple[str | int, ...]]:
+def selector_parts(selector: str) -> list[str]:
+    """Validate runtime input syntax without constructing a configuration."""
     parts = selector.split(".")
     if not selector or any(not _SELECTOR_PART.fullmatch(part) for part in parts):
         raise ValueError(
@@ -85,12 +88,22 @@ def _selector_addresses(root: Any, selector: str) -> list[tuple[str | int, ...]]
             "segments, for example 'input_files[].path'."
         )
 
+    return parts
+
+
+def _selector_addresses(
+    root: Any, selector: str, *, optional: bool = False
+) -> list[tuple[str | int, ...]]:
+    parts = selector_parts(selector)
     current: list[tuple[Any, tuple[str | int, ...]]] = [(root, ())]
     for part in parts:
         expand = part.endswith("[]")
         name = part[:-2] if expand else part
         next_values: list[tuple[Any, tuple[str | int, ...]]] = []
         for value, address in current:
+            if value is None and optional and "[]" not in selector:
+                # A nullable parent model need not exist when its file was omitted.
+                continue
             try:
                 child = _get_member(value, name)
             except (AttributeError, KeyError, TypeError) as exc:
@@ -178,20 +191,17 @@ def build_runtime_input_plan(
             policy = InputCompressionPolicy(port.compression)
         except ValueError as exc:
             raise ValueError(
-                f"InputPort '{port.name}' has unsupported compression policy "
-                f"'{port.compression}'."
+                f"InputPort '{port.name}' has unsupported compression policy '{port.compression}'."
             ) from exc
         if policy is InputCompressionPolicy.NATIVE:
             continue
         selector = port.runtime_selector or port.config_field
-        for address in _selector_addresses(config, selector):
+        for address in _selector_addresses(config, selector, optional=not port.required):
             value = _get_at_address(config, address)
             if value is None or not isinstance(value, (str, Path)) or not is_gzip_path(value):
                 continue
             if address in seen_addresses:
-                raise ValueError(
-                    f"Multiple InputPorts select gzip config value '{selector}'."
-                )
+                raise ValueError(f"Multiple InputPorts select gzip config value '{selector}'.")
             source = Path(value).expanduser()
             if not source.is_file():
                 raise FileNotFoundError(f"Declared gzip input does not exist: {source}")

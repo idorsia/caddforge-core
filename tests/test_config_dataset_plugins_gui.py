@@ -196,3 +196,16 @@ def test_settings_capability_is_optional_and_rejects_duplicate_ownership():
     second=GuiSettingsSpec('two','Two',lambda config:{},('shared',))
     with pytest.raises(ValueError,match='ownership'):
         GuiToolSpec('demo/test','Test','Test',settings=(first,second))
+
+
+def test_optional_provider_isolates_broken_gui_extension(monkeypatch) -> None:
+    """A broken extension must not disable another producer's portable validation."""
+    module = types.ModuleType("healthy_extension")
+    module.Extension = DummyGuiExtension
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setenv("CADD_FORGE_DEV_GUI_EXTENSIONS", "absent_extension:Missing,healthy_extension:Extension")
+    monkeypatch.setattr("caddforge.gui.extensions._iter_gui_entry_points", lambda: [])
+    with pytest.raises(ImportError):
+        discover_gui_extensions()
+    healthy, = discover_gui_extensions(isolate_failures=True)
+    assert healthy.plugin_id == "demo-ext"

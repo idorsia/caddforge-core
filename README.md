@@ -1262,12 +1262,19 @@ its selected backend. All stages are registered, owned children, including tools
 that create their own graphs. Use normal status, logs, cancellation and reviewed
 resume helpers on the parent. Exports include verified descendants under one parent.
 
-This initial durable mode accepts unscattered tool stages only. Use the existing
-blocking `PipelineExecutor` / `run_pipeline` for built-in and scatter/reduce stages;
-their behavior is unchanged. Compute belongs in per-stage configs or pipeline
-defaults, not the coordinator. `PipelineRunConfig` exposes polling/monitoring timeout
-and backend options for controllers; a monitoring timeout leaves scientific jobs
-registered for reattachment. It does not cancel or retry scientific work implicitly.
+Detached pipelines support built-in stages and legacy file or path scatter
+(unreleased). For example, use `filter.tabular` to select rows, bind its
+`filtered_table` output to a tool input and set `scatter: {by: source, chunk_size: 100, strategy: csv}`
+when the input maps to the `source` configuration field. The coordinator retains
+the split plan and checksums, submits local shards asynchronously before waiting,
+and reduces their committed results in shard order. Choose the chunk count with
+available local resources in mind. Tool-declared distribution continues to use
+its own scheduling policy when a scatter submission mode is set.
+
+Use the parent job for cancellation and recovery. An unacknowledged shard or
+changed retained file blocks reuse. Legacy runs without a verified split plan
+cannot safely resume scatter. Compute belongs in per-stage configs or pipeline
+defaults. A monitoring timeout leaves scientific jobs registered for reattachment.
 
 The stage journal preserves submission acknowledgement and artifact/input checksums.
 Explicit recovery can reattach to known live stages, reuse verified completed stages,
@@ -1366,3 +1373,311 @@ GUI submission preparation runs in a short-lived local operation. A `preparing`
 submission phase is not acknowledgement of the complete Slurm graph; the operation
 exits after dispatch and never monitors scientific completion. Only acknowledged
 submissions have the submitting-machine independence guarantee.
+
+### Portable artifact contracts (unreleased)
+
+Core supplies optional `caddforge.host` metadata. Existing pipeline bindings,
+compression, selector syntax and `ArtifactRef` serialization are unchanged.
+Absent semantics mean discovery and retention only for portable clients.
+
+```python
+from caddforge.core import InputPort, OutputPort
+from caddforge.host import Cardinality, InputSemantics, OutputSemantics
+
+candidates = InputPort("candidates", "molecule_collection", "sdf",
+    semantics=InputSemantics("candidate", ("sdf",), ordered=True,
+                             records_per_item=Cardinality(1, None)))
+poses = OutputPort("poses", "pose_collection", "poses_sdf",
+    semantics=OutputSemantics("pose", "sdf", "pose", receptor="flexible",
+                              records_per_item=Cardinality(0, None)))
+```
+
+Here one file contains ordered records. For multiple files use binding
+`files` and set `items` separately. For nested values use `selector` with
+the existing `runtime_selector`. The producer inspects formats, preparation,
+constraints and identities. Pass its ordered `Item` sequences by port name to
+`validate_bindings` for structural checks. A shared `alternative_group`
+selects exactly one port unless all specify `at_most_one`. Paired inputs
+carry matching ordered pair IDs. Required ports outside alternatives must
+be present. Check tool-specific conditions in the producer.
+
+Output declarations describe format, purpose, units, ranking, coordinate
+frame, topology and reuse. Use `assess_records` on a complete committed
+mapping before pagination. Supply trusted source IDs and scoped associations
+keyed by topology port or receptor policy (static or flexible). Producers
+must verify the precise association for each derived ID, including atom and
+frame mappings. Positions start at one. Unknown time omits both time fields.
+Retain all rows, including failures. Only rows with empty `blockers` are
+eligible for incorporation. Never infer identity from ordering or filenames.
+See `tests/test_host_artifacts.py` for producer fixtures.
+
+### Host catalog (unreleased, protocol 1.0)
+
+`from caddforge.host import catalog` exposes `catalog()` as a JSON-compatible
+snapshot of installed tools. The same scan powers CLI discovery. Broken providers
+are diagnosed individually. Multiple claims on a section/name quarantine that ID,
+including development registrations. Never select a provider by import order.
+
+A trusted plugin can add a class attribute such as
+
+```python
+from caddforge.host import Capabilities, HostSpec
+
+host_spec = HostSpec(
+    editable=("temperature",),
+    setup=Capabilities(optional=("chart",)),
+    execution=Capabilities(required=("review",)),
+    results=Capabilities(),
+)
+```
+
+An omitted operation is unsupported. Empty capabilities declare basic support.
+Pass the actual available features as `catalog(available=frozenset({"review"}))`.
+Inspect each operation's blockers separately. Discovery alone grants no execution
+rights. Legacy and incompatible producers stay visible. Execution also requires
+successful setup and separate target readiness. Only expose safe method fields
+as editable. Host settings and file destinations remain managed. Declare all
+input ports and output semantics. Keep defaults serializable, deterministic and
+safe for display. Factories requiring validated data block automatic setup.
+A missing key in defaults differs from an explicit null, false or zero.
+
+The contract fingerprint covers protocol, producer declarations, schema, field
+ownership and ports. The descriptor fingerprint also covers resolved defaults,
+tool ID, provider version and issues. Re-evaluate available capabilities independently.
+The package version and GUI descriptor version do not select the protocol.
+
+### Readiness and local process preview (unreleased)
+
+In a trusted installation start `python -m caddforge.host` with separate stdin,
+stdout and stderr pipes. Use four unsigned big-endian bytes for the UTF-8 JSON
+byte count, then the JSON object, at most 4 MiB per frame. Send one request at
+a time. Drain stderr for diagnostics. Use a client deadline covering discovery
+and the sum of configured probe timeouts. Close the process on timeout or loss
+of framing. Truncated or oversized input ends the session. Replies echo the
+string ID (1–128 characters) with either `result` or a stable `error` code.
+Invalid requests without a usable ID receive null.
+
+```json
+{"id":"1","method":"hello","params":{"protocol":[1,0],"required":["readiness"]}}
+```
+
+A major mismatch or missing required capability blocks negotiation. The lower
+minor wins. Ignore unknown optional fields. Call `catalog` for descriptors or
+`readiness` with `{"tool":"section/name","target":"local"}` independently.
+Use `shutdown` to exit. Without a private workspace the process advertises only read-only operations.
+
+Producers declare `HostSpec(requirements=Requirements(...))`. Each target
+(`planning`, `local`, `allocated`) takes a tuple of `Requirement` objects.
+An empty tuple explicitly declares no checks. An omitted target is unknown.
+For example, a Python dependency can declare `kind="package"`, its distribution
+name, `versions=">=1.0"` and an actionable `remedy`. Executable probes use a
+producer-defined argument vector and a single-capture version pattern when
+constrained. Package versions use PEP 440. Platform identifiers match Python's
+platform.system() and platform.machine(). Trusted adapters supply namespaced
+capability identifiers such as `hardware:gpu` or `editor:network`.
+Optional observations remain visible without blocking. Installation extras,
+managed profiles and administrative actions are advice only. No installation
+is performed. Each request probes afresh. A login process cannot attest worker
+readiness. Run the Python readiness function on the allocation with
+`on_allocated_worker=True` and observed capabilities for that worker.
+
+### Reviewed local jobs (unreleased)
+
+Launch a separate trusted environment per client workspace. Set
+`CADDFORGE_HOST_ROOT` to an absolute, owner-only directory (mode 0700).
+Keep the directory for job lookup, retained assets, reviews and recovery.
+It must be private to that client. A client never selects a registry, filesystem
+path or shell command in a request. This local interface trusts installed
+Python packages and the launching account. Drain diagnostic logs separately.
+Restart the child process after changing installed packages. The client can
+stay running. The Python entry point for individual calls is
+`caddforge.host.bridge.dispatch(method, params)`.
+
+1. Negotiate with `hello`. Inspect `catalog`, choose a public batch descriptor,
+   and check blockers and both planning and local readiness. Only local compute
+   is enabled. HostSpec must declare both targets explicitly.
+2. Send `upload` with base64 `data`. For further chunks repeat the returned
+   `upload` and `offset`. Include `sha256` of the whole file and a suffix such as
+   `.csv` in the final request. Keep the resulting handle. Never send a path.
+3. For `validate`, `prepare` and `review` send the tool ID as `tool`, its current
+   descriptor fingerprint as `descriptor`, editable `settings` and `inputs`
+   mapping port names to ordered handle arrays. The built-in binder supports
+   file, files, value and values bindings. Inline values are ordered arrays of strings. A producer can expose a separate host_input_ports tuple for inline alternatives and private pipeline manifests. Producers implement `inspect_host_input(name, path,
+   index, settings)` returning an inspected `Item`. Keep method settings free of paths,
+   executable commands and secrets. Report unsupported inputs explicitly.
+4. Show the returned snapshot for review. Send `submit` with precisely the
+   returned `review` and `fingerprint` plus a fresh durable `key`. Persist these
+   before sending. If the bridge advertises `lookup`, send that method with
+   the identical three fields to reconcile a lost reply without launching
+   work. It returns the recorded job ID and submission phase, even after a
+   producer upgrade. `phase=unobserved` means no intent was observed at
+   lookup time. An in-flight request may still arrive. Keep cancellation
+   pending and recheck. A conflicting identity returns `key_conflict`.
+   A locked or incomplete intent returns `submission_uncertain`.
+   Only repeat `submit` when execution is still desired. Replaying a
+   request that never reached the host can launch a job.
+   A prepared job ID can be queried even if dispatch acknowledgement was lost.
+   An uncertain intent without an ID requires operator reconciliation. Never
+   create a new key to work around uncertainty. A stale draft needs fresh review.
+5. Use the returned `job` in `status`, `cancel`, `logs` and `results`. Log source
+   indices start at zero. Logs use byte offsets and limits up to 65536. Results
+   use zero-based row offsets and limits up to 100. Only committed metrics and
+   declared artifacts are returned. Keep original review snapshots for older
+   results. Use `download` with a handle and byte offset in chunks up to 1 MiB.
+   Verify the assembled SHA-256 against the original asset manifest.
+   EOF and shutdown leave submitted jobs running.
+
+An optional provider registers `workbench.v1` in `caddforge.host_services`.
+It receives the private root and tool and implements `SetupService` in
+`caddforge.host.services`. The tool declares the capability in its setup,
+execution or result requirements. Missing mandatory features block affected
+operations. For opted-in tools, `workbench_provider` identifies the distribution
+and version when known. Its status is `ready`, `workspace_required`, `absent`,
+`ambiguous`, `invalid_metadata`, `discovery_failed`, `load_failed`,
+`invalid_provider` or `description_failed`. Optional failures preserve the
+basic descriptor. Each encoded Workbench description is limited to 1 MiB. Provider changes invalidate previous review fingerprints.
+See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
+standard-library consumer, offline fixture wheels and a complete round trip.
+
+### Inspect an environment pack (unreleased)
+
+Run `caddforge inspect-env environment.tar.gz --package caddforge-md --package openmm`
+or call `caddforge.core.pack_info.inspect_env_pack(path, ["caddforge-md", "openmm"])`.
+For trusted archives this reads the compressed file twice under the existing shared
+publication lock, once to hash and once to inspect Conda records and installed Python
+distribution metadata. No extraction or environment activation is needed. Save the
+schema 1 JSON by SHA-256 and compare that digest with the selected deployment.
+An existing checksum must match. Legacy or interrupted packs without a sidecar
+report `sidecar_verified: false` and need independent digest confirmation.
+
+Compare platform and architecture from Conda subdirectories and package versions
+with the intended target. Python and Core are always included. Request public package
+names explicitly to avoid exporting the full environment. Missing evidence is null.
+Conflicting records fail inspection. The report omits paths, channels and credentials.
+A package version alone cannot verify a runnable engine. Probe the allocated node
+for executables, drivers, accelerators, libraries, licences and external services.
+
+### Host v1 conformance for plugin authors (unreleased)
+
+The Core wheel includes the frozen standard-library consumer from
+`tests/host_v1/client.py`. Its SHA-256 is pinned in the installed wheel tests.
+Use the following helpers in your producer's release tests with a fresh, private
+absolute workspace and a trusted installed wheel. Supply a representative example
+and expected artifacts independently of the implementation under test.
+
+```python
+import os
+import sys
+from caddforge.host.conformance import Client, check_descriptor, check_review, check_results
+
+def review_example(root, tool_id, bindings, settings):
+    client = Client(sys.executable, {**os.environ, "CADDFORGE_HOST_ROOT": str(root)})
+    tool = check_descriptor(client, tool_id)
+    return client, check_review(client, tool, bindings, settings)
+```
+
+Pass lists of upload handles or inline values as declared by the producer. Expect exact
+JSON settings or supply independently expected values via `normalized=` for all edits.
+Use `None` for an explicitly expected unavailable optional directory. After
+submitting the review and waiting for completion, call
+`check_results(client, job_id, review["snapshot"], expected)` with every expected
+artifact keyed by result path key, including any present optional outputs. Each
+fixture must fit in one 1 MiB download. Record the returned protocol, checked
+operations and limitations. Add separate assertions for numerical tolerances,
+scientific identities and partial results. These helpers test local batch contracts
+and never launch an engine automatically. Run with Python assertions enabled.
+
+Core CI exercises the fixtures through `tests/test_host_jobs.py`. To repeat the
+upgrade with two installed runtimes, set `CADDFORGE_TEST_PRIOR_PYTHON` to the
+absolute interpreter of a prior v1 Core environment with no producer plugins.
+Run the suite in the new environment, first without GUI and then with a compatible
+Workbench provider. The same client keeps its workspace as the interpreter and
+fixture distribution change.
+
+### Scoped Workbench editors (unreleased)
+
+The workspace bridge advertises `editor`. Tools requiring a saved edit declare
+`editor.v1` in `HostSpec.setup.required`. A trusted Workbench provider describes
+one `workbench.editor` with version 1, an ID and title, the editable setting
+names in `fields`, and the SHA-256 of its UTF-8 document in `sha256`.
+Providers implement `editor_document()`, `editor_start(config)` returning
+portable JSON object state, and `editor_save(config, state)` returning a
+validated patch restricted to these settings. Keep all file access with
+the producer using already validated config bindings. An editor has no
+submission capability. Missing mandatory support blocks setup and execution.
+
+Call `editor` with integer `version=1` and an `action`.
+
+- `start` accepts a valid `draft` containing tool, descriptor fingerprint
+  (`descriptor`), settings and bound inputs. Keep the opaque session and
+  revision in the host. Only the serialized state goes to the editor.
+  Verify the document digest and mount in a dedicated sandboxed iframe
+  allowing scripts only. Never import producer code into the parent.
+- `resume` accepts a session and restores the latest acknowledged state and
+  document. The host owns revision checks, expiry display, save and cancel.
+  The following mutations require the session and exact integer revision.
+- `update` replaces the complete `state` object, marks it dirty and revokes
+  previous reviews. Serialize changes and wait for acknowledgement.
+- `save` validates the acknowledged state with the producer and the resulting
+  draft with the ordinary Workbench. A failure retains the dirty edits.
+  Pass the returned `draft` including its editor receipt to `review`. Only
+  explicit `submit` can start a calculation. Later changes invalidate review.
+- `cancel` removes the session and revokes its receipt. Retain the last
+  saved settings and input handles separately to open a new draft.
+  Sessions expire one hour after creation (Unix `expires` in seconds).
+  Access rejects and removes expired sessions. Call `cleanup` to sweep
+  abandoned sessions, up to 100 deletions per call. Uploaded workspace
+  assets and committed jobs have independent lifetimes.
+
+Document, state and draft each have a 1 MiB encoded JSON limit. Treat
+`editor_busy` as a reason to reload before retrying an edit. On a stale
+descriptor or input, recheck the installed producer and start a new draft.
+
+### Retained producer results (unreleased)
+
+For input files that must come from a trusted earlier calculation, declare
+`HostSpec(retained_inputs={"model": (RetainedSource(tool="example/train",
+result_path_key="fit"),)}, ...)`. Keys are input port names bound as a file
+or ordered files. Each accepted source pairs an exact tool ID with an output
+key. On older Core versions without `RetainedSource`, keep this Host
+integration unavailable.
+
+The producer declares `OutputSemantics(reusable=True, ...)` and records
+the closed file's SHA-256 under `Result.extra["retained_sha256"]["fit"]`
+in the worker. On successful completion, the Host checks the committed
+result, job, declared output and digest before issuing a retained copy.
+Supply that result handle directly as an input. Its `producer` record
+includes the tool, job, output key and digest in the review snapshot.
+Uploads, legacy copies and failed results lack trusted provenance and are
+rejected before inspection of a restricted file. This applies to Host
+workspaces with trusted local producers and private storage. CLI callers
+remain responsible for trusting local files.
+
+An optional `host_output_ports` tuple selects public outputs independently of
+pipeline `output_ports`. The same semantics, ownership checks and result keys
+apply. Omitting it preserves the existing output contract. This lets plugins
+keep private logs and implicit pipeline aliases out of the public descriptor.
+
+For a Host submission workers receive `job.metadata["host_input_sha256"]`,
+mapping each bound file port name to its list of reviewed digests in binding
+order. Inline values are omitted. For opaque models, check the exact bytes
+against the reviewed digest **before** deserializing. Fail closed on missing
+or inconsistent evidence. A checksum cannot make untrusted uploads safe.
+
+For one nested batch file, declare a single input port with
+`config_field="exclusion"`, `runtime_selector="exclusion.path"` and
+`InputSemantics("exclusion", ("smi",), binding="selector")`. Bind a
+one-element list of issued file handles to its port name. The top-level
+field belongs to that input. Sibling settings use producer defaults.
+Core validates the nested Pydantic models and checks the resulting Path
+against the reviewed asset. This process binding excludes collection
+selectors, shared top-level fields and arbitrary client-provided paths.
+
+A producer can mark an execution dependency with `required=False` and
+`required_without_input="prepared"` where `prepared` names an input port.
+The unbound readiness response reports the dependency separately. Review
+and submission require it unless the producer validated that binding.
+For a coupled set, enforce completeness in the configuration model.
+Planning requirements cannot depend on later input binding. When checking
+an allocation in Python, pass the verified port names as `bound_inputs`
+(including an empty frozenset for no inputs) to assess the selected route.

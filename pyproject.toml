@@ -11,6 +11,7 @@ dependencies = [
   "conda-pack>=0.9.1",
   "typer>=0.9",
   "pydantic>=2.5",
+  "packaging>=23",
   "pyyaml>=6.0",
   "petname>=2.6",
 ]
@@ -43,3 +44,6 @@ packages = ["src/caddforge"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.hatch.build.targets.wheel.force-include]
+"tests/host_v1/client.py" = "caddforge/host/_client_v1.py"

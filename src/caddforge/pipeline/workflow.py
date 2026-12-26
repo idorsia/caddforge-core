@@ -17,6 +17,8 @@ from pydantic import Field, model_validator
 
 from caddforge.config import BaseConfig
 from caddforge.core import Job, JobStatus, Result
+from caddforge.core.artifacts import ArtifactRef, SplitContract
+from caddforge.core.tool import ToolSpec
 from caddforge.core.execution import (
     BackendOptions,
     build_backend,
@@ -40,6 +42,7 @@ from caddforge.core.runtime_inputs import iter_input_paths
 from caddforge.core.status_refresh import refresh_job_status
 from caddforge.plugins import get_tool
 
+from . import shard_journal as shards
 from .executor import PipelineExecutor, _is_path_field, _is_path_list_field
 from .spec import PipelineSpec, PipelineStageSpec
 
@@ -118,7 +121,6 @@ class DurablePipelineExecutor(PipelineExecutor):
 
     def _run_builtin(self, stage: PipelineStageSpec) -> None:
         """Journal generic stages so recovery never depends on a local monitor."""
-        from caddforge.core.artifacts import ArtifactRef
         from caddforge.core.lifecycle import persist_result
         record = self.ledger.get(stage.id, {})
         if record.get("builtin"):
@@ -197,38 +199,195 @@ class DurablePipelineExecutor(PipelineExecutor):
             "bound_sha256": paths, "bound_versions": {path: _version(Path(path)) for path in paths}}
         self._save_manifest()
 
-    def _submit_scatter_shard(self, stage, index, workflow, cfg, **kwargs):
-        record = self.ledger.setdefault(stage.id, {"shards": {}})
-        shards = record.setdefault("shards", {})
-        digest = hashlib.sha256(json.dumps(cfg.model_dump(mode="json", exclude={"job_name"}), sort_keys=True).encode()).hexdigest()
-        previous = shards.get(str(index))
+    def _plan_scatter(
+        self,
+        stage: PipelineStageSpec,
+        raw_config: dict[str, Any],
+        tool_spec: ToolSpec,
+        split_contract: SplitContract | None,
+    ) -> tuple[list[Any], Path | None]:
+        """Never rewrite existing split inputs under an acknowledged worker."""
+        from pydantic_core import to_jsonable_python
+
+        self._check_cancelled()
+        raw_config.update(registry_path=str(self.registry), export_results=False)
+        if raw_config.get("distribution", {}).get("enabled"):
+            raise ValueError("Specify scatter or tool distribution, not both")
+        record = self.ledger.get(stage.id)
+        shards.verify_declarations(self.pipeline_job, stage.id, record or {})
+        signature = shards.digest([stage.model_dump(mode="json"), raw_config])
+        if record is not None:
+            if record.get("plan_hash") != signature:
+                raise ValueError("Scatter plan changed or lacks verification evidence")
+            shards.verify(record["split_sha256"])
+            for index, entry in record["shards"].items():
+                child = shards.owned_child(
+                    self.pipeline_job, stage.id, int(index), entry, self.registry
+                )
+                decision = shards.action(child, self.config)
+                if decision == "reuse verified shard":
+                    shards.result_evidence(child, self._load_completed_result(child))
+                shards.verify(entry["inputs"])
+                shards.verify(entry.get("outputs", {}))
+            path = record["plan"]
+            return _record(Path(path))["values"], Path(record["manifest"]) if record[
+                "manifest"
+            ] else None
+        values, manifest = super()._plan_scatter(stage, raw_config, tool_spec, split_contract)
+        path = self.root / "stages" / stage.id / "scatter-plan.json"
+        atomic_write_json(path, {"values": to_jsonable_python(values)})
+        self.ledger[stage.id] = {
+            "shards": {},
+            "phase": "planned",
+            "plan_hash": signature,
+            "plan": str(path),
+            "manifest": str(manifest) if manifest else None,
+            "split_sha256": shards.hashes([values, manifest, path]),
+        }
+        self._save_manifest()
+        return values, manifest
+
+    def _submit_scatter_shard(
+        self, stage: PipelineStageSpec, index: int, workflow: Any, cfg: BaseConfig, **kwargs: Any
+    ) -> Job:
+        """Serialize cancellation and acknowledgement, leaving workers concurrent."""
+        from caddforge.core.execution import submit_prepared_workflow_job
+        from caddforge.core.execution_state import begin_attempt
+
+        entries = self.ledger[stage.id]["shards"]
+        signature = shards.digest(cfg.model_dump(mode="json", exclude={"job_name"}))
+        ports = kwargs.get("input_ports", ())
+        inputs = shards.hashes(list(iter_input_paths(cfg, ports)))
+        previous = entries.get(str(index))
         if previous:
-            if previous["config_hash"] != digest:
-                raise ValueError("Recorded scatter configuration changed")
-            job = get_job(previous["job_id"], registry_path=self.registry)
-            if job is None:
-                raise ExecutionUncertainError("Scatter acknowledgement is unavailable")
-            result = load_result_for_job(job)
-            if result and result.status == JobStatus.COMPLETED:
-                for key, expected in result.extra.get("artifact_sha256", {}).items():
-                    if file_sha256(Path(result.paths[key])) != expected:
-                        raise ValueError("Committed scatter output changed")
+            if previous["config_hash"] != signature or previous["inputs"] != inputs:
+                raise ValueError("Recorded scatter configuration or inputs changed")
+            job = shards.owned_child(self.pipeline_job, stage.id, index, previous, self.registry)
+            decision = shards.action(job, cfg)
+            if decision != "retry stopped shard":
+                if "outputs" in previous:
+                    shards.verify(previous["outputs"])
                 return job
-            if self.config.resume and job.status in TERMINAL:
-                from caddforge.core.execution import submit_prepared_workflow_job
-                from caddforge.core.execution_state import begin_attempt
+            if not self.config.resume:
+                raise ExecutionUncertainError("Review the stopped shard before retrying")
+
+        with submission_lock(self.root, lock_name=".pipeline.lock"):
+            self._check_cancelled()
+            if previous:
+                previous["phase"] = "retrying"
+                self._save_manifest()
                 begin_attempt(job)
-                return submit_prepared_workflow_job(workflow, cfg, job,
-                    backend_name=cfg.backend, local_async=True, backend_options=self.backend_options,
-                    submission_cwd=self.base_dir, input_ports=kwargs.get("input_ports", ()))
-            raise ExecutionUncertainError("Recover the recorded scatter task before resuming its stage")
-        callback = kwargs["prepared_job_callback"]
-        def prepared(job):
-            shards[str(index)] = {"job_id": job.id, "config_hash": digest}
-            callback(job)
+                job = submit_prepared_workflow_job(
+                    workflow,
+                    cfg,
+                    job,
+                    backend_name=cfg.backend,
+                    local_async=True,
+                    backend_options=self.backend_options,
+                    submission_cwd=self.base_dir,
+                    input_ports=ports,
+                )
+            else:
+                entry = entries[str(index)] = {
+                    "config_hash": signature,
+                    "inputs": inputs,
+                    "phase": "preparing",
+                }
+                self._save_manifest()
+                annotate = kwargs["prepared_job_callback"]
+
+                def prepared(child: Job) -> None:
+                    child.metadata["verify_output_collections"] = shards.collections(
+                        stage, get_tool(*stage.tool.split("/", 1)).plugin
+                    )
+                    entry.update(job_id=child.id, phase="prepared")
+                    annotate(child)
+
+                def committed(child: Job) -> None:
+                    entry["phase"] = "submitting"
+                    self._save_manifest()
+
+                kwargs.update(prepared_job_callback=prepared, prepared_job_committed=committed)
+                job = submit_workflow(workflow, cfg, local_async=True, **kwargs)
+            entries[str(index)]["phase"] = "submitted"
             self._save_manifest()
-        kwargs["prepared_job_callback"] = prepared
-        return submit_workflow(workflow, cfg, **kwargs)
+            return job
+
+    def _prepare_gz_boundaries(
+        self,
+        config: dict,
+        config_cls: type[BaseConfig],
+        stage: PipelineStageSpec,
+        plugin: Any,
+        **kwargs: Any,
+    ) -> tuple[dict, Any]:
+        """Keep worker destinations stable and private across monitor timeouts."""
+        from dataclasses import replace
+
+        prepared, state = super()._prepare_gz_boundaries(
+            config, config_cls, stage, plugin, **kwargs
+        )
+        if state.outputs:
+            directory = self.root / "stages" / stage.id / "pending-compression"
+            directory.mkdir(parents=True, exist_ok=True)
+            for index, boundary in enumerate(state.outputs):
+                key = shards.digest([boundary.config_field, boundary.requested_path])
+                path = directory / f"{key}{boundary.staging_path.suffix}"
+                prepared[boundary.config_field] = path
+                state.outputs[index] = replace(boundary, staging_path=path)
+            # Cleanup must not remove worker-owned files on cancellation or timeout.
+            state.staged_output_paths.clear()
+            state.retain_source = True
+        return prepared, state
+
+    @staticmethod
+    def _persist_completed_result(job: Job, result: Result) -> None:
+        """Commit transformed paths and their checksums in one canonical record."""
+        from caddforge.core.artifacts import output_checksums
+
+        if "verify_output_collections" in job.metadata:
+            transformed = output_checksums(result.paths, job.metadata["verify_output_collections"])
+            original = result.extra["committed_outputs"]
+            for path in original.keys() & transformed.keys():
+                if original[path] != transformed[path]:
+                    raise ValueError("Scatter output changed during compression")
+            result.extra.setdefault("worker_outputs", original)
+            result.extra["committed_outputs"] = transformed
+            if supplied := result.extra.get("artifact_sha256"):
+                result.extra.setdefault("worker_artifact_sha256", supplied)
+                result.extra["artifact_sha256"] = {
+                    key: transformed[str(result.paths[key])] for key in supplied
+                }
+        PipelineExecutor._persist_completed_result(job, result)
+
+    def _finalize_gz_result(self, job: Job, result: Result, state: Any) -> None:
+        """Journal stable paths after any compressed output has been published."""
+        if "shard_index" in job.metadata:
+            shards.result_evidence(job, result)
+        if state.outputs:
+            super()._finalize_gz_result(job, result, state)
+            # Only now may cleanup retire the verified private staging files.
+            state.staged_output_paths.update(boundary.staging_path for boundary in state.outputs)
+        if "shard_index" in job.metadata:
+            record = self.ledger[job.metadata["stage_id"]]["shards"][
+                str(job.metadata["shard_index"])
+            ]
+            evidence = shards.result_evidence(job, result)
+            if record.get("outputs", evidence) != evidence:
+                raise ValueError("Recorded scatter output changed")
+            record.update(outputs=evidence, phase="completed")
+            self._save_manifest()
+
+    def _reduce_shard_artifacts(
+        self, stage: PipelineStageSpec, shard_artifacts: list[dict[str, ArtifactRef]], **kwargs: Any
+    ) -> dict[str, ArtifactRef]:
+        self._check_cancelled()
+        for entry in self.ledger[stage.id]["shards"].values():
+            shards.verify(entry["outputs"])
+        reduced = super()._reduce_shard_artifacts(stage, shard_artifacts, **kwargs)
+        self._check_cancelled()
+        self.ledger[stage.id]["phase"] = "completed"
+        return reduced
 
     def _annotate_stage_job(
         self, job: Job, stage_id: str, *, shard_index: int | None = None
@@ -245,7 +404,10 @@ class DurablePipelineExecutor(PipelineExecutor):
         parent.save_metadata(self.root / "metadata.json")
         record_job(parent, self.registry)
         self.pipeline_job.metadata = parent.metadata
-        self.ledger[stage_id].update(job_id=job.id, phase="submitting")
+        if shard_index is None:
+            self.ledger[stage_id].update(job_id=job.id, phase="submitting")
+        else:
+            self.ledger[stage_id]["phase"] = "submitting"
         self._save_manifest()
 
     def _check_cancelled(self) -> None:
@@ -600,15 +762,23 @@ class PipelineWorkflow:
                     stage.id,
                     summary=f"Submitting or monitoring {stage.tool}; scientific progress belongs to its registered job",
                 )
+                executor._check_cancelled()
                 if stage.type:
                     executor._run_builtin(stage)
                     for child in executor.stage_jobs[stage.id]:
-                        job.metadata.setdefault("child_job_ids", []).append(child.id)
+                        if child.id not in job.metadata.setdefault("child_job_ids", []):
+                            job.metadata["child_job_ids"].append(child.id)
                         job.metadata.setdefault("child_run_directories", {})[child.id] = str(child.run_directory)
                     job.save_metadata(Path(job.run_directory) / "metadata.json")
+                    record_job(job, registry_path=self.config.registry_path)
                     executor._save_manifest()
                 elif stage.scatter and stage.scatter.submission is None:
                     PipelineExecutor._run_tool(executor, stage)
+                    executor.stage_jobs[stage.id] = [
+                        get_job(child.id, registry_path=executor.registry) or child
+                        for child in executor.stage_jobs[stage.id]
+                    ]
+                    executor._save_manifest()
                 else:
                     executor._run_tool(stage)
             primary = get_job(executor.pipeline_job.metadata.get("primary_job_id", ""), registry_path=self.config.registry_path) if job.metadata.get("distribution_parent") else None
@@ -640,14 +810,14 @@ def inspect_pipeline(job: Job, config: PipelineRunConfig) -> list[ResumeTask]:
     ledger = _record(Path(job.run_directory) / "pipeline-stages.json")
     for stage in config.pipeline.stages:
         record = ledger.get(stage.id)
-        if record and record.get("shards"):
-            for shard in record["shards"].values():
-                child = get_job(shard["job_id"], registry_path=config.registry_path)
-                if child is None:
-                    tasks.append(ResumeTask(job.id, stage.id, "blocked", blockers=("Scatter declaration unavailable",)))
-                else:
-                    result = load_result_for_job(child)
-                    tasks.append(ResumeTask(child.id, stage.id, "reuse verified shard" if result and result.status == JobStatus.COMPLETED else "retry stopped shard"))
+        if stage.scatter and stage.scatter.submission is None:
+            try:
+                shards.verify_declarations(job, stage.id, record or {})
+            except ExecutionUncertainError as exc:
+                tasks.append(ResumeTask(job.id, stage.id, "blocked", blockers=(str(exc),)))
+                continue
+        if record and "shards" in record:
+            tasks.extend(shards.inspect_shards(job, stage.id, record, config))
             continue
         if not record:
             tasks.append(ResumeTask(job.id, stage.id, "start unstarted stage"))
