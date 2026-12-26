@@ -11,7 +11,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticCustomError
 
 from caddforge.config import BaseConfig
 from caddforge.core.filesystem import file_sha256
@@ -119,7 +120,21 @@ def prepare(
                     raise ProtocolError("invalid_inline_value")
                 value = handle
                 source = {"value": value}
-            item = Item.model_validate(inspect(name, value, index, dict(values)))
+            try:
+                item = Item.model_validate(inspect(name, value, index, deepcopy(values)))
+            except (ValueError, OSError, TypeError, RuntimeError) as exc:
+                raise ValidationError.from_exception_data(
+                    "Input",
+                    [
+                        {
+                            "loc": ("inputs", name, index),
+                            "type": PydanticCustomError(
+                                "invalid_record", "Check the selected input"
+                            ),
+                            "input": None,
+                        }
+                    ],
+                ) from exc
             evidence[name].append({**source, "item": item.model_dump(mode="json")})
             bound.append(value)
             items[name].append(item)
