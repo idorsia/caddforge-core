@@ -91,6 +91,12 @@ def _describe(
         raise ValueError("Invalid contract")
     fields = model.model_fields
     bound = {port.config_field for port in inputs}
+    if spec and spec.requirements:
+        for target in ("planning", "local", "allocated"):
+            for requirement in getattr(spec.requirements, target) or ():
+                port_name = requirement.required_without_input
+                if port_name and (target == "planning" or port_name not in {p.name for p in inputs}):
+                    issues.append("invalid_conditional_requirement")
     if spec and spec.retained_inputs:
         files = {
             p.name

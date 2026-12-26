@@ -757,3 +757,32 @@ class Config(BaseConfig):
             break
         time.sleep(0.25)
     check_results(client, job, review["snapshot"], {"text": b"absent" if omit else data})
+
+
+def test_local_dependency_unless_reviewed_input(tmp_path: Path) -> None:
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path / "installed"),
+            "CADDFORGE_HOST_ROOT": str(tmp_path / "workspace"),
+            "CADD_FORGE_DEV_PLUGINS": "",
+        },
+    )
+    source = "from caddforge.host import Requirement\n" + PRODUCER.replace(
+        "source: Path", "source: Path | None = None"
+    ).replace('source",semantics=', 'source",required=False,semantics=').replace(
+        "local=()",
+        'local=(Requirement(kind="package",name="absent-preparer-xyz",required=False,required_without_input="document",remedy="Provide a document"),)',
+    )
+    install(tmp_path, 1, source)
+    tool = check_descriptor(client, "sample/echo")
+    draft = {"tool": tool["id"], "descriptor": tool["descriptor_fingerprint"]}
+    assert client.call("validate", **draft)["valid"]
+    assert client.request("review", **draft)["error"] == "local_not_ready"
+    assert client.request("review", **draft, inputs={"document": []})["error"] == "invalid_binding"
+    asset = client.call(
+        "upload", data="YQ==", suffix=".txt", sha256=hashlib.sha256(b"a").hexdigest()
+    )
+    snapshot = check_review(client, tool, {"document": [asset["handle"]]}, {})["snapshot"]
+    assert snapshot["readiness"]["local"]["checks"][0]["status"] == "missing"

@@ -34,6 +34,19 @@ class Example:
     host_spec = HostSpec(editable=('flag','limit','note'),setup=Capabilities(optional=('chart',)),
         execution=Capabilities(required=('review',)),results=Capabilities())
 
+from caddforge.host import Requirement, Requirements
+conditional = Requirement(kind="package", name="tool", required=False,
+                          required_without_input="source", remedy="Supply source")
+
+class InvalidPlanning(Example):
+    name = "planning"
+    host_spec = HostSpec(requirements=Requirements(planning=(conditional,)))
+
+class InvalidPort(Example):
+    name = "port"
+    input_ports = ()
+    host_spec = HostSpec(requirements=Requirements(local=(conditional,)))
+
 class Old(Example):
     name = 'old'
     host_spec = None
@@ -257,3 +270,10 @@ def test_host_outputs_leave_pipeline_aliases_unchanged(tmp_path, monkeypatch):
         descriptor = next(t for t in catalog()["tools"] if t["id"] == "sample/novel")
         assert "invalid_ownership" in descriptor["blockers"]["execution"]
         assert [port["result_path_key"] for port in descriptor["outputs"]] == ["fitted"]
+
+
+def test_conditional_declarations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install(tmp_path, monkeypatch, ["InvalidPlanning", "InvalidPort"])
+    tools = {tool["id"]: tool for tool in catalog()["tools"]}
+    for name in ("sample/planning", "sample/port"):
+        assert "invalid_conditional_requirement" in tools[name]["issues"]

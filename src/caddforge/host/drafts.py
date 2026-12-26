@@ -82,11 +82,10 @@ def prepare(
     if spec.operation != "batch" or spec.visibility != "public":
         raise ProtocolError("unsupported_operation")
     reports = {}
-    for target in ("planning", "local") if execute else ("planning",):
-        report = readiness(spec.requirements, target)
-        if report.status != "ready":
-            raise ProtocolError(f"{target}_not_ready")
-        reports[target] = report.model_dump(mode="json")
+    planning = readiness(spec.requirements, "planning")
+    if planning.status != "ready":
+        raise ProtocolError("planning_not_ready")
+    reports["planning"] = planning.model_dump(mode="json")
     values = params.get("settings", {})
     bindings = params.get("inputs", {})
     if not isinstance(values, dict) or values.keys() - set(spec.editable):
@@ -201,6 +200,11 @@ def prepare(
     scientific = {name: value for name, value in config if name not in BaseConfig.model_fields}
     if any(getattr(config, k) != v for k, v in policy) or _paths(scientific) - allowed:
         raise ProtocolError("compute_policy_violation")
+    if execute:
+        local = readiness(spec.requirements, "local", bound_inputs=frozenset(evidence))
+        if local.status != "ready":
+            raise ProtocolError("local_not_ready")
+        reports["local"] = local.model_dump(mode="json")
     normalized = config.model_dump(mode="json", include=set(spec.editable))
     snapshot = {
         "descriptor": descriptor,
