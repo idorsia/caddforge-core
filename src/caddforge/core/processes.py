@@ -120,6 +120,12 @@ def run_streaming(
                             else:
                                 process.terminate()
                             process.wait(timeout=5)
+                            if kill_process_group_on_timeout:
+                                # A cooperative leader can exit before its children.
+                                try:
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
                         except (ProcessLookupError, subprocess.TimeoutExpired):
                             try:
                                 if kill_process_group_on_timeout:
