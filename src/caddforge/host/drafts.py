@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import platform
 import sys
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -128,7 +129,7 @@ def prepare(
     except ValueError as exc:
         raise ProtocolError("invalid_binding") from exc
     policy = BaseConfig(job_name="host", registry_path=root / "registry.sqlite")
-    payload = {**data, **policy.model_dump()}
+    payload = {**deepcopy(data), **policy.model_dump()}
     details = {}
     if provider:
         config, details = provider.validate(payload)

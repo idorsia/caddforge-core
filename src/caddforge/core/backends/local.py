@@ -254,23 +254,23 @@ class LocalBackend(Backend):
         Returns:
             JobHandle: Handle for tracking the async job.
         """
+        run_dir = self._prepare_run_directory(job).resolve()
+        job.run_directory = run_dir
+        stdout_path = run_dir / "stdout.log"
+        stderr_path = run_dir / "stderr.log"
+        results_dir = run_dir / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+
+        payload_path = (run_dir / "local_payload.pkl").resolve()
+        try:  # pragma: no cover
+            import cloudpickle as pickle  # type: ignore
+        except Exception:  # pragma: no cover
+            import pickle  # type: ignore
+
+        job.backend = self.name
+        begin_attempt(job)
         proc = None
         try:
-            run_dir = self._prepare_run_directory(job).resolve()
-            job.run_directory = run_dir
-            stdout_path = run_dir / "stdout.log"
-            stderr_path = run_dir / "stderr.log"
-            results_dir = run_dir / "results"
-            results_dir.mkdir(parents=True, exist_ok=True)
-
-            payload_path = (run_dir / "local_payload.pkl").resolve()
-            try:  # pragma: no cover
-                import cloudpickle as pickle  # type: ignore
-            except Exception:  # pragma: no cover
-                import pickle  # type: ignore
-
-            job.backend = self.name
-            begin_attempt(job)
             payload = {
                 "job": job.to_metadata_dict(),
                 "run_callable": run_callable,

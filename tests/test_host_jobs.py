@@ -286,6 +286,7 @@ Producer.input_ports=(InputPort("document","file","source",semantics=InputSemant
     binding="files",ordered=True,items=Cardinality(1,None))),)
 """
     )
+    after_source = module.read_text()
     (tool,) = discover(json.dumps(client.call("catalog")))
     handles = [
         client.call("upload", data="", sha256=hashlib.sha256(b"").hexdigest(), suffix=".txt")[
@@ -298,6 +299,14 @@ Producer.input_ports=(InputPort("document","file","source",semantics=InputSemant
         "descriptor": tool["descriptor_fingerprint"],
         "inputs": {"document": handles},
     }
+    assert client.request("review", **draft)["error"] == "changed_input_binding"
+    before_source = (
+        after_source.replace("import model_validator", "import field_validator")
+        .replace('@model_validator(mode="after")', '@field_validator("source",mode="before")')
+        .replace("def reverse(self):", "def reverse(cls,self):")
+        .replace("self.source.reverse()", "self.reverse()")
+    )
+    module.write_text(before_source)
     assert client.request("review", **draft)["error"] == "changed_input_binding"
     module.write_text(
         PRODUCER
@@ -330,3 +339,33 @@ Job.save_metadata=interrupt
     with pytest.raises(subprocess.CalledProcessError):
         client.call("submit", **request)
     assert client.request("submit", **request)["error"] == "submission_uncertain"
+
+
+def test_contended_attempt_preserves_committed_result(tmp_path: Path) -> None:
+    import pytest
+
+    from caddforge.core import Job, JobStatus, LocalBackend, Result
+    from caddforge.core.execution import load_result_for_job
+    from caddforge.core.execution_state import (
+        ExecutionUncertainError,
+        begin_attempt,
+        submission_lock,
+    )
+    from caddforge.core.lifecycle import persist_result
+
+    registry = tmp_path / "registry.sqlite"
+    job = Job("original", "echo", run_directory=tmp_path / "run")
+    job.run_directory.mkdir()
+    begin_attempt(job)
+    persist_result(
+        job,
+        Result(job.id, job.tool_name, JobStatus.COMPLETED, {"count": 3}),
+        registry_path=registry,
+    )
+    with (
+        submission_lock(job.run_directory, lock_name=".maintenance.lock"),
+        pytest.raises(ExecutionUncertainError),
+    ):
+        LocalBackend(async_mode=True, registry_path=registry).submit(job, print)
+    result = load_result_for_job(job)
+    assert result.status == JobStatus.COMPLETED and result.metrics == {"count": 3}

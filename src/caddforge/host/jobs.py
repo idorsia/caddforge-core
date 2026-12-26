@@ -97,7 +97,10 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
         except Exception as exc:
             raise ProtocolError("submission_uncertain") from exc
         intent.update(phase="submitted")
-        atomic_write_json(path, intent)
+        try:
+            atomic_write_json(path, intent)
+        except OSError as exc:
+            raise ProtocolError("submission_uncertain") from exc
         return {"job": job.id, "phase": intent["phase"]}
 
 
