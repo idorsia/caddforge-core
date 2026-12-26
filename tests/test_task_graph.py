@@ -452,3 +452,33 @@ def test_workflow_can_opt_into_durable_deferred_slurm_submission(tmp_path, monke
     job = submit_workflow(GraphWorkflow(), config, backend_name="slurm",
                           runs_root=tmp_path / "runs", defer_submission=True)
     assert job.metadata["deferred"]
+
+
+@pytest.mark.parametrize("outcome", [JobStatus.CANCELLED, JobStatus.COMPLETED, JobStatus.FAILED])
+def test_graph_cancel_during_terminal_publication(tmp_path, monkeypatch, outcome):
+    """A worker has written terminal metadata but has not yet updated SQLite."""
+    from caddforge.core import lifecycle
+    from caddforge.core.execution_state import begin_attempt
+    from caddforge.core.job_registry import get_job, record_job
+    from caddforge.core.task_graph import cancel_task_graph
+
+    parent, _, final = graph(tmp_path)
+    registry = final.config.registry_path
+    parent.run_directory.mkdir()
+    begin_attempt(parent)
+    parent.status = JobStatus.RUNNING
+    record_job(parent, registry_path=registry)
+    stale = get_job(parent.id, registry_path=registry)
+    observed = []
+
+    def pause_before_registry(job, *, registry_path):
+        assert get_job(job.id, registry_path=registry).status == JobStatus.RUNNING
+        cancel_task_graph(stale, final.config)
+        observed.append(get_job(job.id, registry_path=registry).status)
+        record_job(job, registry_path=registry_path)
+
+    monkeypatch.setattr(lifecycle, "record_job", pause_before_registry)
+    persist_result(parent, Result(parent.id, parent.tool_name, outcome), registry_path=registry)
+    assert observed == [outcome]
+    assert stale.status == outcome
+    assert read_task_result(parent).status == outcome
