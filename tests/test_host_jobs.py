@@ -159,6 +159,7 @@ def test_review_submit_and_reconcile(tmp_path: Path) -> None:
     assert client.call("review", **draft)["snapshot"]["settings"]["copies"] == 2
     selected = {**draft["inputs"], "note": ["annotation"]}
     revised = check_review(client, updated, selected, {"style": "long", "annotate": True})
+    assert revised["snapshot"]["settings"]["style"] == "long"
     second = client.call(
         "submit", review=revised["review"], fingerprint=revised["fingerprint"], key="updated"
     )["job"]
@@ -167,6 +168,14 @@ def test_review_submit_and_reconcile(tmp_path: Path) -> None:
             break
         time.sleep(0.1)
     check_results(client, second, revised["snapshot"], {"text": data * 2, "extra": data * 2})
+
+    with pytest.raises(ValueError, match="unavailable"):
+        check_results(client, second, revised["snapshot"], {"text": data * 2, "extra": None})
+    with pytest.raises(ValueError, match="Required"):
+        check_results(client, second, revised["snapshot"], {"text": None})
+    with pytest.raises(ValueError, match="values changed"):
+        check_review(client, updated, selected, {"annotate": 1})
+    check_review(client, updated, selected, {"annotate": 1}, normalized={"annotate": True})
 
     # Removal cannot silently drop a user edit, even after refreshing the descriptor.
     install(tmp_path, 3, PRODUCER)
@@ -493,3 +502,42 @@ Producer.inspect_host_input=inspect
         "b",
         "c",
     ]
+
+
+def test_silent_default_is_not_a_valid_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Client(sys.executable, {})
+    tool = {"id": "fixture", "descriptor_fingerprint": "version"}
+    snapshot = {"descriptor": tool, "inputs": {}, "settings": {"style": "plain"}}
+
+    def call(method: str, **params: object) -> dict[str, object]:
+        if method == "validate":
+            return {**snapshot, "valid": True}
+        return {"snapshot": snapshot}
+
+    monkeypatch.setattr(client, "call", call)
+    with pytest.raises(ValueError, match="values changed"):
+        check_review(client, tool, {}, {"style": "long"})
+
+
+def test_explicit_optional_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Client(sys.executable, {})
+    snapshot = {
+        "descriptor": {
+            "protocol": [1, 0],
+            "id": "fixture",
+            "outputs": [{"required": False, "result_path_key": "folder"}],
+        }
+    }
+
+    def call(method: str, **params: object) -> dict[str, object]:
+        return {
+            "snapshot": snapshot,
+            "status": "COMPLETED",
+            "total": 1,
+            "rows": [{"kind": "artifact", "name": "folder", "available": False}],
+        }
+
+    monkeypatch.setattr(client, "call", call)
+    assert check_results(client, "job", snapshot, {"folder": None})["unavailable"] == ["folder"]
+    with pytest.raises(ValueError, match="unavailable"):
+        check_results(client, "job", snapshot, {})

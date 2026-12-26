@@ -44,6 +44,8 @@ def check_review(
     tool: dict[str, Any],
     inputs: dict[str, list[str]],
     settings: dict[str, Any],
+    *,
+    normalized: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate producer-supplied examples and verify ordered reviewed bindings."""
     draft = {
@@ -70,11 +72,19 @@ def check_review(
         raise ValueError("Validation and review differ")
     if settings.keys() - snapshot["settings"].keys():
         raise ValueError("Missing reviewed settings")
+    expected = settings if normalized is None else normalized
+    if expected.keys() != settings.keys():
+        raise ValueError("Expected normalization must cover exactly the supplied settings")
+    observed_settings = {key: snapshot["settings"][key] for key in settings}
+    if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(
+        observed_settings, sort_keys=True, allow_nan=False
+    ):
+        raise ValueError("Selected setting values changed")
     return review
 
 
 def check_results(
-    client: Client, job: str, snapshot: dict[str, Any], expected: dict[str, bytes]
+    client: Client, job: str, snapshot: dict[str, Any], expected: dict[str, bytes | None]
 ) -> dict[str, Any]:
     """Compare small, complete fixture results to independently expected artifact bytes."""
     ports = snapshot["descriptor"]["outputs"]
@@ -82,7 +92,10 @@ def check_results(
     required = {p["result_path_key"] for p in ports if p["required"]}
     if not required <= expected.keys() <= declared:
         raise ValueError("Expected artifacts disagree with output ports")
-    if any(len(data) > 1024 * 1024 for data in expected.values()):
+    unavailable = {name for name, data in expected.items() if data is None}
+    if required & unavailable:
+        raise ValueError("Required artifacts must be available")
+    if any(len(data) > 1024 * 1024 for data in expected.values() if data is not None):
         raise ValueError("Fixture artifacts must fit in a single 1 MiB download")
     found = set()
     offset = 0
@@ -98,9 +111,12 @@ def check_results(
                 row["kind"] != "artifact"
                 or name not in expected
                 or name in found
-                or not row["available"]
+                or row["available"] is not (name not in unavailable)
             ):
                 raise ValueError("Unexpected or unavailable artifact")
+            if name in unavailable:
+                found.add(name)
+                continue
             asset = row["asset"]
             data = base64.b64decode(
                 client.call("download", handle=asset["handle"])["data"], validate=True
@@ -122,7 +138,8 @@ def check_results(
     return {
         "protocol": snapshot["descriptor"]["protocol"],
         "tool": snapshot["descriptor"]["id"],
-        "checked": ["results", "download"] if found else ["results"],
-        "artifacts": sorted(found),
+        "checked": ["results", "download"] if found - unavailable else ["results"],
+        "artifacts": sorted(found - unavailable),
+        "unavailable": sorted(unavailable),
         "limitations": ["local batch fixture only", "no engine qualification"],
     }

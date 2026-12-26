@@ -1551,7 +1551,9 @@ def review_example(root, tool_id, bindings, settings):
     return client, check_review(client, tool, bindings, settings)
 ```
 
-Pass lists of upload handles or inline values as declared by the producer. After
+Pass lists of upload handles or inline values as declared by the producer. Expect exact
+JSON settings or supply independently expected values via `normalized=` for all edits.
+Use `None` for an explicitly expected unavailable optional directory. After
 submitting the review and waiting for completion, call
 `check_results(client, job_id, review["snapshot"], expected)` with every expected
 artifact keyed by result path key, including any present optional outputs. Each
