@@ -10,12 +10,16 @@ import sys
 import time
 from pathlib import Path
 
-from host_v1.client import Client, discover
+import pytest
+from host_v1.client import discover
 from host_v1.distribution import install
+
+from caddforge.host.conformance import Client, check_descriptor, check_results, check_review
 
 PRODUCER = """
 import time
 from uuid import uuid4
+from typing import Literal
 from pathlib import Path
 from caddforge.config import BaseConfig
 from caddforge.core import Job,Result,JobStatus,InputPort,OutputPort
@@ -24,6 +28,7 @@ from caddforge.host import HostSpec,Requirements,Capabilities,InputSemantics,Out
 class Config(BaseConfig):
     source: Path
     copies: int = 1
+    style: Literal["plain","short"] = "plain"
 
 class Workflow:
     def __init__(self,config):
@@ -46,7 +51,7 @@ class Producer:
     workflow_cls=Workflow
     input_ports=(InputPort("document","file","source",semantics=InputSemantics("text",("txt",))),)
     output_ports=(OutputPort("reply","file","text",semantics=OutputSemantics("text","txt","artifact")),)
-    host_spec=HostSpec(editable=("copies",),requirements=Requirements(planning=(),local=()),
+    host_spec=HostSpec(editable=("copies","style"),requirements=Requirements(planning=(),local=()),
         setup=Capabilities(),execution=Capabilities(),results=Capabilities())
 
     def inspect_host_input(self,name,path,index,settings):
@@ -54,10 +59,20 @@ class Producer:
 """
 
 
+def test_frozen_consumer() -> None:
+    import inspect
+
+    installed = Path(inspect.getfile(Client)).read_bytes()
+    assert (
+        hashlib.sha256(installed).hexdigest()
+        == "64e1f202f6a36be8c2b92fd2b3a65afd543cc47c5cae7a5d84cd84bebebb9c80"
+    )
+
+
 def test_review_submit_and_reconcile(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     client = Client(
-        sys.executable,
+        os.environ.get("CADDFORGE_TEST_PRIOR_PYTHON", sys.executable),
         {
             **os.environ,
             "PYTHONPATH": str(tmp_path / "installed"),
@@ -85,7 +100,8 @@ def test_review_submit_and_reconcile(tmp_path: Path) -> None:
         == "unmanaged_setting"
     )
     assert client.call("prepare", **draft)["valid"]
-    review = client.call("review", **draft)
+    assert check_descriptor(client, tool["id"]) == tool
+    review = check_review(client, tool, draft["inputs"], {})
     request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "unique"}
     assert client.request("submit", **dict(request, fingerprint="stale"))["error"] == "stale_review"
     job = client.call("submit", **request)["job"]
@@ -106,14 +122,34 @@ def test_review_submit_and_reconcile(tmp_path: Path) -> None:
     handle = result["rows"][0]["asset"]["handle"]
     assert base64.b64decode(client.call("download", handle=handle)["data"]) == data
 
+    report = check_results(client, job, review["snapshot"], {"text": data})
+    assert report["protocol"] == [1, 0] and report["artifacts"] == ["text"]
+    with pytest.raises(ValueError, match="bytes"):
+        check_results(client, job, review["snapshot"], {"text": b"wrong"})
+
     # Only the environment changes. The consumer object and historical job stay live.
-    install(
-        tmp_path,
-        2,
-        PRODUCER.replace("copies: int = 1", "copies: int = 2\n    annotate: bool = False").replace(
-            'editable=("copies",)', 'editable=("copies","annotate")'
-        ),
+    evolved = (
+        PRODUCER.replace(
+            "copies: int = 1",
+            "copies: int = 2\n    annotate: bool = False\n    note: str | None = None",
+        )
+        .replace('"plain","short"', '"plain","short","long"')
+        .replace('editable=("copies","style")', 'editable=("copies","style","annotate")')
+        .replace(
+            "    host_spec=",
+            """
+    input_ports += (InputPort("note","file","note",required=False,
+        semantics=InputSemantics("annotation",("txt",),binding="value")),)
+    output_ports += (OutputPort("extra","file","extra",required=False,
+        semantics=OutputSemantics("auxiliary","txt","artifact")),)
+    host_spec=""",
+        )
+        .replace(
+            '{"text":path}', '{"text":path,"extra":path} if self.config.annotate else {"text":path}'
+        )
     )
+    client.python = sys.executable
+    install(tmp_path, 2, evolved)
     (updated,) = discover(json.dumps(client.call("catalog")))
     assert updated["defaults"]["copies"] == 2 and updated["defaults"]["annotate"] is False
     assert client.request("submit", **dict(request, key="new"))["error"] == "stale_descriptor"
@@ -121,6 +157,37 @@ def test_review_submit_and_reconcile(tmp_path: Path) -> None:
     assert client.call("results", job=job)["snapshot"] == review["snapshot"]
     draft["descriptor"] = updated["descriptor_fingerprint"]
     assert client.call("review", **draft)["snapshot"]["settings"]["copies"] == 2
+    selected = {**draft["inputs"], "note": ["annotation"]}
+    revised = check_review(client, updated, selected, {"style": "long", "annotate": True})
+    assert revised["snapshot"]["settings"]["style"] == "long"
+    second = client.call(
+        "submit", review=revised["review"], fingerprint=revised["fingerprint"], key="updated"
+    )["job"]
+    for _ in range(20):
+        if client.call("status", job=second)["status"] == "COMPLETED":
+            break
+        time.sleep(0.1)
+    check_results(client, second, revised["snapshot"], {"text": data * 2, "extra": data * 2})
+
+    with pytest.raises(ValueError, match="unavailable"):
+        check_results(client, second, revised["snapshot"], {"text": data * 2, "extra": None})
+    with pytest.raises(ValueError, match="Required"):
+        check_results(client, second, revised["snapshot"], {"text": None})
+    with pytest.raises(ValueError, match="values changed"):
+        check_review(client, updated, selected, {"annotate": 1})
+    check_review(client, updated, selected, {"annotate": 1}, normalized={"annotate": True})
+
+    # Removal cannot silently drop a user edit, even after refreshing the descriptor.
+    install(tmp_path, 3, PRODUCER)
+    assert client.request("review", **draft)["error"] == "stale_descriptor"
+    latest = check_descriptor(client, tool["id"])
+    draft["descriptor"] = latest["descriptor_fingerprint"]
+    assert (
+        client.request("review", **draft, settings={"annotate": True})["error"]
+        == "unmanaged_setting"
+    )
+    assert client.call("review", **draft)["snapshot"]["settings"]["copies"] == 1
+    check_results(client, job, review["snapshot"], {"text": data})
     (root / "assets" / asset["handle"] / "data.txt").write_bytes(b"changed")
     assert client.request("review", **draft)["error"] == "stale_asset"
 
@@ -435,3 +502,42 @@ Producer.inspect_host_input=inspect
         "b",
         "c",
     ]
+
+
+def test_silent_default_is_not_a_valid_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Client(sys.executable, {})
+    tool = {"id": "fixture", "descriptor_fingerprint": "version"}
+    snapshot = {"descriptor": tool, "inputs": {}, "settings": {"style": "plain"}}
+
+    def call(method: str, **params: object) -> dict[str, object]:
+        if method == "validate":
+            return {**snapshot, "valid": True}
+        return {"snapshot": snapshot}
+
+    monkeypatch.setattr(client, "call", call)
+    with pytest.raises(ValueError, match="values changed"):
+        check_review(client, tool, {}, {"style": "long"})
+
+
+def test_explicit_optional_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Client(sys.executable, {})
+    snapshot = {
+        "descriptor": {
+            "protocol": [1, 0],
+            "id": "fixture",
+            "outputs": [{"required": False, "result_path_key": "folder"}],
+        }
+    }
+
+    def call(method: str, **params: object) -> dict[str, object]:
+        return {
+            "snapshot": snapshot,
+            "status": "COMPLETED",
+            "total": 1,
+            "rows": [{"kind": "artifact", "name": "folder", "available": False}],
+        }
+
+    monkeypatch.setattr(client, "call", call)
+    assert check_results(client, "job", snapshot, {"folder": None})["unavailable"] == ["folder"]
+    with pytest.raises(ValueError, match="unavailable"):
+        check_results(client, "job", snapshot, {})

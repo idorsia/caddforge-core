@@ -1531,3 +1531,40 @@ names explicitly to avoid exporting the full environment. Missing evidence is nu
 Conflicting records fail inspection. The report omits paths, channels and credentials.
 A package version alone cannot verify a runnable engine. Probe the allocated node
 for executables, drivers, accelerators, libraries, licences and external services.
+
+### Host v1 conformance for plugin authors (unreleased)
+
+The Core wheel includes the frozen standard-library consumer from
+`tests/host_v1/client.py`. Its SHA-256 is pinned in the installed wheel tests.
+Use the following helpers in your producer's release tests with a fresh, private
+absolute workspace and a trusted installed wheel. Supply a representative example
+and expected artifacts independently of the implementation under test.
+
+```python
+import os
+import sys
+from caddforge.host.conformance import Client, check_descriptor, check_review, check_results
+
+def review_example(root, tool_id, bindings, settings):
+    client = Client(sys.executable, {**os.environ, "CADDFORGE_HOST_ROOT": str(root)})
+    tool = check_descriptor(client, tool_id)
+    return client, check_review(client, tool, bindings, settings)
+```
+
+Pass lists of upload handles or inline values as declared by the producer. Expect exact
+JSON settings or supply independently expected values via `normalized=` for all edits.
+Use `None` for an explicitly expected unavailable optional directory. After
+submitting the review and waiting for completion, call
+`check_results(client, job_id, review["snapshot"], expected)` with every expected
+artifact keyed by result path key, including any present optional outputs. Each
+fixture must fit in one 1 MiB download. Record the returned protocol, checked
+operations and limitations. Add separate assertions for numerical tolerances,
+scientific identities and partial results. These helpers test local batch contracts
+and never launch an engine automatically. Run with Python assertions enabled.
+
+Core CI exercises the fixtures through `tests/test_host_jobs.py`. To repeat the
+upgrade with two installed runtimes, set `CADDFORGE_TEST_PRIOR_PYTHON` to the
+absolute interpreter of a prior v1 Core environment with no producer plugins.
+Run the suite in the new environment, first without GUI and then with a compatible
+Workbench provider. The same client keeps its workspace as the interpreter and
+fixture distribution change.
