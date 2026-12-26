@@ -36,3 +36,49 @@ def discover(payload: str) -> list[dict[str, Any]]:
         and tool.get("blockers", {}).get("setup") == []
         and tool["blockers"].get("execution") == []
     ]
+
+
+class Client:
+    """A fixed standard-library client. Each request can use a fresh environment."""
+
+    def __init__(self, python: str, env: dict[str, str]) -> None:
+        self.python = python
+        self.env = env
+
+    def request(self, method: str, **params: Any) -> dict[str, Any]:
+        import struct
+        import subprocess
+
+        requests = [
+            {
+                "id": "init",
+                "method": "hello",
+                "params": {"protocol": [1, 0], "required": ["catalog"]},
+            },
+            {"id": "op", "method": method, "params": params},
+        ]
+        frames = [json.dumps(r).encode() for r in requests]
+        proc = subprocess.run(
+            [self.python, "-m", "caddforge.host"],
+            input=b"".join(struct.pack(">I", len(f)) + f for f in frames),
+            env=self.env,
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+        data = proc.stdout
+        for expected in requests:
+            (size,) = struct.unpack(">I", data[:4])
+            assert size <= 4194304
+            response = json.loads(data[4 : 4 + size])
+            assert response["id"] == expected["id"]
+            data = data[4 + size :]
+            if expected["id"] == "init":
+                assert response["result"]["protocol"] == [1, 0]
+        assert not data
+        return response
+
+    def call(self, method: str, **params: Any) -> dict[str, Any]:
+        response = self.request(method, **params)
+        assert "error" not in response, response
+        return response["result"]
