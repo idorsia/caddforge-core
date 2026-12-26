@@ -1667,3 +1667,12 @@ field belongs to that input. Sibling settings use producer defaults.
 Core validates the nested Pydantic models and checks the resulting Path
 against the reviewed asset. This process binding excludes collection
 selectors, shared top-level fields and arbitrary client-provided paths.
+
+A producer can mark an execution dependency with `required=False` and
+`required_without_input="prepared"` where `prepared` names an input port.
+The unbound readiness response reports the dependency separately. Review
+and submission require it unless the producer validated that binding.
+For a coupled set, enforce completeness in the configuration model.
+Planning requirements cannot depend on later input binding. When checking
+an allocation in Python, pass the verified port names as `bound_inputs`
+(including an empty frozenset for no inputs) to assess the selected route.

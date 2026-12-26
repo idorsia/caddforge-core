@@ -157,3 +157,26 @@ else:
     assert started.exists()
     time.sleep(0.7)
     assert not leaked.exists()
+
+
+def test_conditional_worker_requirement() -> None:
+    plan = Requirements(
+        allocated=(
+            Requirement(
+                kind="package",
+                name="absent-preparer-xyz",
+                required=False,
+                required_without_input="prepared",
+                remedy="Supply prepared input",
+            ),
+        )
+    )
+    for bindings, status in (
+        (None, "ready"),
+        (frozenset(), "blocked"),
+        (frozenset({"other"}), "blocked"),
+        (frozenset({"prepared"}), "ready"),
+    ):
+        report = readiness(plan, "allocated", on_allocated_worker=True, bound_inputs=bindings)
+        assert report.status == status
+        assert report.checks[0].status == "missing"

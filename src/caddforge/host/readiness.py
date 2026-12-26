@@ -38,6 +38,7 @@ class Requirement(BaseModel):
         "provider",
     ]
     required: bool = Field(default=True, strict=True)
+    required_without_input: Name | None = None
     versions: str = ""
     arguments: tuple[str, ...] = ("--version",)
     version_pattern: Name | None = None
@@ -50,6 +51,8 @@ class Requirement(BaseModel):
     @model_validator(mode="after")
     def validate_versions(self) -> Requirement:
         """Use PEP 440 for dependencies and exact identifiers for capabilities."""
+        if self.required_without_input and self.required:
+            raise ValueError("Conditional requirements must be optional before input binding")
         if self.kind == "executable":
             if Path(self.name).name != self.name:
                 raise ValueError("Executable must be a command name")
@@ -162,6 +165,7 @@ def readiness(
     *,
     capabilities: frozenset[str] = frozenset(),
     on_allocated_worker: bool = False,
+    bound_inputs: frozenset[str] | None = None,
 ) -> Readiness:
     """Probe afresh on the owning host. Never substitute login-node observations.
 
@@ -179,7 +183,17 @@ def readiness(
         return Readiness(target=target, status="unknown", reason="undeclared_target")
     checks = tuple(_observe(item, capabilities) for item in selected)
     blockers = [
-        item.status for item in checks if item.requirement.required and item.status != "ready"
+        item.status
+        for item in checks
+        if item.status != "ready"
+        and (
+            item.requirement.required
+            or (
+                bound_inputs is not None
+                and item.requirement.required_without_input
+                and item.requirement.required_without_input not in bound_inputs
+            )
+        )
     ]
     status = "ready"
     if blockers:
