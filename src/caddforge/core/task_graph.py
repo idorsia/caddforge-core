@@ -343,6 +343,31 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
             if child.id != parent.id
         )
         cancelled_coordinators: set[str] = set()
+
+        def already_finished(job: Job) -> bool:
+            """Mirror a concurrent worker's outcome before returning to the caller."""
+            # A coordinator can observe the cancellation marker and publish its own
+            # terminal metadata before persist_result reaches the registry write.
+            if job.status not in TERMINAL:
+                result = read_task_result(job)
+                if result is None or result.status not in TERMINAL:
+                    return False
+                if result.job_id != job.id:
+                    raise ExecutionUncertainError(f"Result identity mismatch for {job.id}")
+                job.status = result.status
+            if job.id == parent.id:
+                current = get_job(job.id, registry_path=config.registry_path)
+                if current and current.status not in TERMINAL:
+                    if current.metadata.get("attempt_id") not in {
+                        None, job.metadata.get("attempt_id")
+                    }:
+                        raise ExecutionUncertainError(f"Execution attempt was superseded: {job.id}")
+                    record_job(job, registry_path=config.registry_path)
+                parent.status, parent.finished_at = job.status, job.finished_at
+            if job.status == JobStatus.CANCELLED:
+                cancelled_coordinators.add(job.id)
+            return True
+
         # Stop enclosing handles before evaluating their synchronous inner tasks.
         for path in sorted(dict.fromkeys(paths), key=lambda value: len(Path(value).parts)):
             metadata = Path(path) / "metadata.json"
@@ -350,12 +375,7 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
                 continue
             job = Job.from_metadata_dict(json.loads(metadata.read_text()))
             restore_handle(job)
-            if job.status in TERMINAL:
-                if job.status == JobStatus.CANCELLED:
-                    cancelled_coordinators.add(job.id)
-                continue
-            result = read_task_result(job)
-            if result is not None and result.status in TERMINAL:
+            if already_finished(job):
                 continue
             backend = build_backend(job.backend, config)
             if backend.restore_handle(job) is not None:
@@ -374,8 +394,15 @@ def cancel_task_graph(parent: Job, config: BaseConfig) -> None:
                 "uncertain",
             }:
                 raise RuntimeError(f"Cannot verify a cancellable process handle for {job.id}")
-            committed = read_task_result(job)
-            if committed is not None and committed.status in TERMINAL:
+            # A worker may have published its outcome while the backend stopped it.
+            latest = Job.from_metadata_dict(json.loads(metadata.read_text()))
+            if latest.id != job.id or latest.run_directory != job.run_directory:
+                raise ExecutionUncertainError(f"Execution identity changed: {job.id}")
+            restore_handle(latest)
+            if latest.metadata.get("attempt_id") != job.metadata.get("attempt_id"):
+                raise ExecutionUncertainError(f"Execution attempt was superseded: {job.id}")
+            job = latest
+            if already_finished(job):
                 continue
             if read_state(job):
                 set_phase(job, "cancelled", status=JobStatus.CANCELLED.value)

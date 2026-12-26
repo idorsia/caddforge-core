@@ -433,7 +433,14 @@ def test_detached_parallel_table_cancellation(tmp_path, monkeypatch):
                 job for job in children if job and (Path(job.run_directory) / "entered").exists()
             ]
             if len(active) == 2:
-                break
+                # Workers can enter before the coordinator commits both submissions.
+                journal = json.loads((parent.run_directory / "pipeline-stages.json").read_text())
+                submitted = {
+                    entry["job_id"] for entry in journal["split"]["shards"].values()
+                    if entry["phase"] == "submitted"
+                }
+                if submitted == {job.id for job in active}:
+                    break
             time.sleep(0.05)
         cancel_workflow_job(current, BaseConfig(registry_path=cfg.registry_path))
         assert len(active) == 2
