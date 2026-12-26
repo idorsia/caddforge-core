@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import time
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,7 +24,7 @@ LIMIT = 1024 * 1024
 
 def _bounded(value: Any, root: Path) -> None:
     data = json.dumps(value, allow_nan=False, separators=(",", ":"))
-    if len(data) > LIMIT or str(root) in data:
+    if len(data) > LIMIT or json.dumps(str(root))[1:-1] in data:
         raise ProtocolError("invalid_editor_payload")
 
 
@@ -88,6 +89,8 @@ def reviewed(root: Path, params: dict[str, Any], features: frozenset[str]) -> It
             or _scope(draft) != record["scope"]
         ):
             raise ProtocolError("stale_editor")
+        _document(draft, root)
+        _read(path)
         draft.snapshot["editor"] = proof
         yield draft
 
@@ -96,7 +99,10 @@ def _document(draft: Draft, root: Path) -> str:
     desc = draft.snapshot["descriptor"]
     if "editor.v1" not in desc["spec"]["setup"]["required"]:
         raise ProtocolError("unsupported_editor")
-    source = draft.provider.editor_document()
+    try:
+        source = draft.provider.editor_document()
+    except (Exception, SystemExit) as exc:
+        raise ProtocolError("editor_unavailable") from exc
     if (
         not isinstance(source, str)
         or sha256(source.encode()).hexdigest() != desc["workbench"]["editor"]["sha256"]
@@ -183,7 +189,7 @@ def editor(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
             _bounded(state, root)
             record.update(state=state, dirty=True, saved=False)
         elif action == "save":
-            patch = draft.provider.editor_save(draft.config, record["state"])
+            patch = draft.provider.editor_save(draft.config, deepcopy(record["state"]))
             fields = draft.snapshot["descriptor"]["workbench"]["editor"]["fields"]
             if not isinstance(patch, dict) or patch.keys() - set(fields):
                 raise ProtocolError("invalid_editor_patch")

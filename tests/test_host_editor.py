@@ -23,11 +23,14 @@ class Service:
         return (self.root/"document").read_text()
     def describe(self):
         return {"editor":{"id":"copies","fields":["copies"],"version":1,
-        "sha256":hashlib.sha256(self.editor_document().encode()).hexdigest()}}
+        "sha256":hashlib.sha256((self.root/"manifest").read_bytes()).hexdigest()}}
     def validate(self,values): return Config.model_validate(values),{}
     def prepared(self,*args): pass
     def editor_start(self,cfg): return {"copies":cfg.copies}
-    def editor_save(self,cfg,state): return state
+    def editor_save(self,cfg,state):
+        patch=dict(state)
+        state["leak"]=str(self.root)
+        return patch
 class Entry:
     dist=type("Dist",(),{"name":"test-service","version":"1"})
     def load(self): return Service
@@ -37,9 +40,10 @@ services.metadata=type("Discovery",(),{"entry_points":staticmethod(lambda **kw:[
 
 
 def test_editor(tmp_path: Path) -> None:
-    root = tmp_path / "state"
+    root = tmp_path / "état"
     root.mkdir(mode=0o700)
     (root / "document").write_text("first version")
+    (root / "manifest").write_text("first version")
     client = Client(
         sys.executable,
         {
@@ -81,6 +85,7 @@ def test_editor(tmp_path: Path) -> None:
         )
 
     key = a["session"]
+    assert action(key, "update", 0, state={"leak": str(root)})["error"] == "invalid_editor_payload"
     assert action("a" * 32, "resume", 0)["error"] == "unknown_editor"
     assert action(key, "update", 0, state={"copies": "bad"})["result"]["dirty"]
     assert action(key, "save", 1)["error"] == "validation_failed"
@@ -92,11 +97,23 @@ def test_editor(tmp_path: Path) -> None:
     action(key, "update", 2, state={"copies": 3})
     saved = action(key, "save", 3)["result"]
     assert saved["saved"] and not saved["dirty"] and not (root / "runs").exists()
+    assert saved["state"] == {"copies": 3} and str(root) not in str(action(key, "resume", 0))
     assert saved["draft"]["settings"] == {"copies": 3}
     assert action(key, "resume", 0)["result"]["draft"] == saved["draft"]
     wrong = {**saved["draft"], "settings": {"copies": 4}}
     assert client.request("review", **wrong)["error"] == "stale_editor"
     review = client.call("review", **saved["draft"])
+    (root / "document").unlink()
+    assert client.request("review", **saved["draft"])["error"] == "editor_unavailable"
+    (root / "document").write_text("tampered")
+    assert client.request("review", **saved["draft"])["error"] == "stale_editor"
+    assert (
+        client.request(
+            "submit", key="tampered", review=review["review"], fingerprint=review["fingerprint"]
+        )["error"]
+        == "stale_editor"
+    )
+    (root / "document").write_text("first version")
     action(key, "update", 4, state={"copies": 4})
     assert (
         client.request(
@@ -108,6 +125,7 @@ def test_editor(tmp_path: Path) -> None:
     assert action(key, "cancel", 5)["result"]["cancelled"]
     assert action(key, "resume", 5)["error"] == "unknown_editor"
     (root / "document").write_text("updated")
+    (root / "manifest").write_text("updated")
     assert action(b["session"], "resume", 0)["error"] == "stale_descriptor"
     draft["descriptor"] = check_descriptor(client, "sample/echo")["descriptor_fingerprint"]
     c = client.call("editor", version=1, action="start", draft=draft)
