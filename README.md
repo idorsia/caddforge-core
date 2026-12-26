@@ -1398,3 +1398,38 @@ frame mappings. Positions start at one. Unknown time omits both time fields.
 Retain all rows, including failures. Only rows with empty `blockers` are
 eligible for incorporation. Never infer identity from ordering or filenames.
 See `tests/test_host_artifacts.py` for producer fixtures.
+
+### Host catalog (unreleased, protocol 1.0)
+
+`from caddforge.host import catalog` exposes `catalog()` as a JSON-compatible
+snapshot of installed tools. The same scan powers CLI discovery. Broken providers
+are diagnosed individually. Multiple claims on a section/name quarantine that ID,
+including development registrations. Never select a provider by import order.
+
+A trusted plugin can add a class attribute such as
+
+```python
+from caddforge.host import Capabilities, HostSpec
+
+host_spec = HostSpec(
+    editable=("temperature",),
+    setup=Capabilities(optional=("chart",)),
+    execution=Capabilities(required=("review",)),
+    results=Capabilities(),
+)
+```
+
+An omitted operation is unsupported. Empty capabilities declare basic support.
+Pass the actual available features as `catalog(available=frozenset({"review"}))`.
+Inspect each operation's blockers separately. Discovery alone grants no execution
+rights. Legacy and incompatible producers stay visible. Execution also requires
+successful setup and separate target readiness. Only expose safe method fields
+as editable. Host settings and file destinations remain managed. Declare all
+input ports and output semantics. Keep defaults serializable, deterministic and
+safe for display. Factories requiring validated data block automatic setup.
+A missing key in defaults differs from an explicit null, false or zero.
+
+The contract fingerprint covers protocol, producer declarations, schema, field
+ownership and ports. The descriptor fingerprint also covers resolved defaults,
+tool ID, provider version and issues. Re-evaluate available capabilities independently.
+The package version and GUI descriptor version do not select the protocol.
