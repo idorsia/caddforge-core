@@ -1513,3 +1513,21 @@ It receives the private root and tool and implements `SetupService` in
 execution or result requirements. Missing mandatory features block affected
 operations. See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
 standard-library consumer, offline fixture wheels and a complete round trip.
+
+### Inspect an environment pack (unreleased)
+
+Run `caddforge inspect-env environment.tar.gz --package caddforge-md --package openmm`
+or call `caddforge.core.pack_info.inspect_env_pack(path, ["caddforge-md", "openmm"])`.
+For trusted archives this reads the compressed file twice under the existing shared
+publication lock, once to hash and once to inspect Conda records and installed Python
+distribution metadata. No extraction or environment activation is needed. Save the
+schema 1 JSON by SHA-256 and compare that digest with the selected deployment.
+An existing checksum must match. Legacy or interrupted packs without a sidecar
+report `sidecar_verified: false` and need independent digest confirmation.
+
+Compare platform and architecture from Conda subdirectories and package versions
+with the intended target. Python and Core are always included. Request public package
+names explicitly to avoid exporting the full environment. Missing evidence is null.
+Conflicting records fail inspection. The report omits paths, channels and credentials.
+A package version alone cannot verify a runnable engine. Probe the allocated node
+for executables, drivers, accelerators, libraries, licences and external services.
