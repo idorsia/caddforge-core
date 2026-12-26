@@ -31,9 +31,18 @@ def test_retained_source(tmp_path: Path) -> None:
     module.write_text(
         PRODUCER.replace(
             '{"text":path})', '{"text":path},extra={"retained_sha256":{"text":file_sha256(path)}})'
-        ).replace(
+        )
+        .replace(
             'OutputSemantics("text","txt","artifact")',
             'OutputSemantics("text","txt","artifact",reusable=True)',
+        )
+        .replace(
+            'print("working")',
+            """
+        import hashlib
+        assert job.metadata["host_input_sha256"] == {
+            "document": [hashlib.sha256(self.config.source.read_bytes()).hexdigest()]}
+        """,
         )
         + """
 from caddforge.host import RetainedSource

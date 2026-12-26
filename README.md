@@ -1647,3 +1647,14 @@ Uploads, legacy copies and failed results lack trusted provenance and are
 rejected before inspection of a restricted file. This applies to Host
 workspaces with trusted local producers and private storage. CLI callers
 remain responsible for trusting local files.
+
+An optional `host_output_ports` tuple selects public outputs independently of
+pipeline `output_ports`. The same semantics, ownership checks and result keys
+apply. Omitting it preserves the existing output contract. This lets plugins
+keep private logs and implicit pipeline aliases out of the public descriptor.
+
+For a Host submission workers receive `job.metadata["host_input_sha256"]`,
+mapping each bound file port name to its list of reviewed digests in binding
+order. Inline values are omitted. For opaque models, check the exact bytes
+against the reviewed digest **before** deserializing. Fail closed on missing
+or inconsistent evidence. A checksum cannot make untrusted uploads safe.
