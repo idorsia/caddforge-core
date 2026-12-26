@@ -1627,3 +1627,23 @@ Call `editor` with integer `version=1` and an `action`.
 Document, state and draft each have a 1 MiB encoded JSON limit. Treat
 `editor_busy` as a reason to reload before retrying an edit. On a stale
 descriptor or input, recheck the installed producer and start a new draft.
+
+### Retained producer results (unreleased)
+
+For input files that must come from a trusted earlier calculation, declare
+`HostSpec(retained_inputs={"model": (RetainedSource(tool="example/train",
+result_path_key="fit"),)}, ...)`. Keys are input port names bound as a file
+or ordered files. Each accepted source pairs an exact tool ID with an output
+key. On older Core versions without `RetainedSource`, keep this Host
+integration unavailable.
+
+The producer declares `OutputSemantics(reusable=True, ...)` and records
+the closed file's SHA-256 under `Result.extra["retained_sha256"]["fit"]`
+in the worker. On successful completion, the Host checks the committed
+result, job, declared output and digest before issuing a retained copy.
+Supply that result handle directly as an input. Its `producer` record
+includes the tool, job, output key and digest in the review snapshot.
+Uploads, legacy copies and failed results lack trusted provenance and are
+rejected before inspection of a restricted file. This applies to Host
+workspaces with trusted local producers and private storage. CLI callers
+remain responsible for trusting local files.
