@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from .port_semantics import InputSemantics, OutputSemantics
 from pathlib import Path
 from typing import Any, Literal, Iterator, Callable, Iterable
 
@@ -103,6 +104,7 @@ class InputPort:
     description: str | None = None
     compression: InputCompressionPolicy | str = InputCompressionPolicy.TRANSPARENT_GZIP
     runtime_selector: str | None = None
+    semantics: InputSemantics | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,7 @@ class OutputPort:
     required: bool = True
     path_collection_column: str | None = None
     config_field: str | None = None
+    semantics: OutputSemantics | None = None
 
 
 @dataclass(frozen=True)

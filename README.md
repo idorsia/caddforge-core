@@ -1361,3 +1361,40 @@ GUI submission preparation runs in a short-lived local operation. A `preparing`
 submission phase is not acknowledgement of the complete Slurm graph; the operation
 exits after dispatch and never monitors scientific completion. Only acknowledged
 submissions have the submitting-machine independence guarantee.
+
+### Portable artifact contracts (unreleased)
+
+Core supplies optional `caddforge.host` metadata. Existing pipeline bindings,
+compression, selector syntax and `ArtifactRef` serialization are unchanged.
+Absent semantics mean discovery and retention only for portable clients.
+
+```python
+from caddforge.core import InputPort, OutputPort
+from caddforge.host import Cardinality, InputSemantics, OutputSemantics
+
+candidates = InputPort("candidates", "molecule_collection", "sdf",
+    semantics=InputSemantics("candidate", ("sdf",), ordered=True,
+                             records_per_item=Cardinality(1, None)))
+poses = OutputPort("poses", "pose_collection", "poses_sdf",
+    semantics=OutputSemantics("pose", "sdf", "pose", receptor="flexible",
+                              records_per_item=Cardinality(0, None)))
+```
+
+Here one file contains ordered records. For multiple files use binding
+`files` and set `items` separately. For nested values use `selector` with
+the existing `runtime_selector`. The producer inspects formats, preparation,
+constraints and identities. Pass its ordered `Item` sequences by port name to
+`validate_bindings` for structural checks. A shared `alternative_group`
+selects exactly one port unless all specify `at_most_one`. Paired inputs
+carry matching ordered pair IDs. Required ports outside alternatives must
+be present. Check tool-specific conditions in the producer.
+
+Output declarations describe format, purpose, units, ranking, coordinate
+frame, topology and reuse. Use `assess_records` on a complete committed
+mapping before pagination. Supply trusted source IDs and scoped associations
+keyed by topology port or receptor policy (static or flexible). Producers
+must verify the precise association for each derived ID, including atom and
+frame mappings. Positions start at one. Unknown time omits both time fields.
+Retain all rows, including failures. Only rows with empty `blockers` are
+eligible for incorporation. Never infer identity from ordering or filenames.
+See `tests/test_host_artifacts.py` for producer fixtures.
