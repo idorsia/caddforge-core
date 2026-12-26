@@ -130,9 +130,10 @@ def test_incomplete_version_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert readiness(Requirements(local=(check,)), "local").status == status
 
 
-def test_timeout_stops_descendants(tmp_path: Path) -> None:
+def test_timeout_stops_descendants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
     started = tmp_path / "started"
     leaked = tmp_path / "leaked"
     script = f"""
