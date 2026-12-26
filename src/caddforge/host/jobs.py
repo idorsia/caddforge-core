@@ -19,19 +19,19 @@ from caddforge.core.status_refresh import get_refreshed_job
 
 from .assets import Assets, ProtocolError, page, token
 from .catalog import fingerprint
-from .drafts import prepare
+from .editors import reviewed
 
 
 def review(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
     """Persist the exact normalized descriptor, bindings and environment reviewed."""
-    draft = prepare(root, params, features, execute=True)
-    key = uuid4().hex
-    digest = fingerprint(draft.snapshot)
-    atomic_write_json(
-        root / "reviews" / f"{key}.json",
-        {"draft": params, "fingerprint": digest, "snapshot": draft.snapshot},
-    )
-    return {"review": key, "fingerprint": digest, "snapshot": draft.snapshot}
+    with reviewed(root, params, features) as draft:
+        key = uuid4().hex
+        digest = fingerprint(draft.snapshot)
+        atomic_write_json(
+            root / "reviews" / f"{key}.json",
+            {"draft": params, "fingerprint": digest, "snapshot": draft.snapshot},
+        )
+        return {"review": key, "fingerprint": digest, "snapshot": draft.snapshot}
 
 
 def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
@@ -55,53 +55,53 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
         if not source.is_file():
             raise ProtocolError("unknown_review")
         record = json.loads(source.read_text())
-        draft = prepare(root, record["draft"], features, execute=True)
-        if (
-            record["fingerprint"] != params["fingerprint"]
-            or fingerprint(draft.snapshot) != record["fingerprint"]
-        ):
-            raise ProtocolError("stale_review")
-        workflow = draft.tool.workflow_cls(draft.config)
-        intent = {"request": params, "phase": "preparing"}
-        atomic_write_json(path, intent)
-
-        def prepared(job: Job) -> None:
-            if not Path(job.run_directory).resolve().is_relative_to(root / "runs"):
-                raise ProtocolError("invalid_job_root")
-            job.metadata["host_review"] = params["review"]
-            job.metadata["section"] = draft.tool.section
-            if draft.provider is not None:
-                draft.provider.prepared(draft.config, job, draft.snapshot["workbench"])
-
-        def committed(job: Job) -> None:
-            intent.update(job_id=job.id, phase="prepared")
+        with reviewed(root, record["draft"], features) as draft:
+            if (
+                record["fingerprint"] != params["fingerprint"]
+                or fingerprint(draft.snapshot) != record["fingerprint"]
+            ):
+                raise ProtocolError("stale_review")
+            workflow = draft.tool.workflow_cls(draft.config)
+            intent = {"request": params, "phase": "preparing"}
             atomic_write_json(path, intent)
 
-        try:
-            job = submit_workflow(
-                workflow,
-                draft.config,
-                backend_name="local",
-                runs_root=root / "runs",
-                registry_path=root / "registry.sqlite",
-                submission_cwd=root,
-                local_async=True,
-                prepared_job_callback=prepared,
-                prepared_job_committed=committed,
-                input_ports=getattr(draft.tool.plugin, "input_ports", ()),
-            )
-        except JobPreparationError as exc:
-            intent.update(phase="preparation_failed", job_id=exc.job.id)
-            atomic_write_json(path, intent)
-            return {"job": exc.job.id, "phase": intent["phase"]}
-        except Exception as exc:
-            raise ProtocolError("submission_uncertain") from exc
-        intent.update(phase="submitted")
-        try:
-            atomic_write_json(path, intent)
-        except OSError as exc:
-            raise ProtocolError("submission_uncertain") from exc
-        return {"job": job.id, "phase": intent["phase"]}
+            def prepared(job: Job) -> None:
+                if not Path(job.run_directory).resolve().is_relative_to(root / "runs"):
+                    raise ProtocolError("invalid_job_root")
+                job.metadata["host_review"] = params["review"]
+                job.metadata["section"] = draft.tool.section
+                if draft.provider is not None:
+                    draft.provider.prepared(draft.config, job, draft.snapshot["workbench"])
+
+            def committed(job: Job) -> None:
+                intent.update(job_id=job.id, phase="prepared")
+                atomic_write_json(path, intent)
+
+            try:
+                job = submit_workflow(
+                    workflow,
+                    draft.config,
+                    backend_name="local",
+                    runs_root=root / "runs",
+                    registry_path=root / "registry.sqlite",
+                    submission_cwd=root,
+                    local_async=True,
+                    prepared_job_callback=prepared,
+                    prepared_job_committed=committed,
+                    input_ports=getattr(draft.tool.plugin, "input_ports", ()),
+                )
+            except JobPreparationError as exc:
+                intent.update(phase="preparation_failed", job_id=exc.job.id)
+                atomic_write_json(path, intent)
+                return {"job": exc.job.id, "phase": intent["phase"]}
+            except Exception as exc:
+                raise ProtocolError("submission_uncertain") from exc
+            intent.update(phase="submitted")
+            try:
+                atomic_write_json(path, intent)
+            except OSError as exc:
+                raise ProtocolError("submission_uncertain") from exc
+            return {"job": job.id, "phase": intent["phase"]}
 
 
 def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
