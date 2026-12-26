@@ -687,3 +687,62 @@ services.metadata=type("Discovery",(),{"entry_points":staticmethod(lambda **kw:[
     blocked = next(t for t in client.call("catalog")["tools"] if t["id"] == "sample/echo")
     assert blocked["workbench_provider"]["status"] == "description_failed"
     assert "missing:workbench.v1" in blocked["blockers"]["setup"]
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_scalar_selector(tmp_path: Path, rewrite: bool) -> None:
+    """A reviewed file cannot be silently replaced during nested validation."""
+    module = (
+        PRODUCER.replace(
+            "class Config(BaseConfig):\n    source: Path",
+            """from pydantic import BaseModel, model_validator
+class Source(BaseModel):
+    path: Path
+    @model_validator(mode="after")
+    def normalize(self):
+        if REWRITE:
+            self.path = Path("other.txt")
+        return self
+class Config(BaseConfig):
+    source: Source""".replace("REWRITE", repr(rewrite)),
+        )
+        .replace("self.config.source.read_bytes()", "self.config.source.path.read_bytes()")
+        .replace(
+            'semantics=InputSemantics("text",("txt",))',
+            'runtime_selector="source.path",semantics=InputSemantics("text",("txt",),binding="selector")',
+        )
+    )
+    (tmp_path / "demo.py").write_text(module)
+    client = Client(
+        sys.executable,
+        dict(
+            os.environ,
+            PYTHONPATH=str(tmp_path),
+            CADDFORGE_HOST_ROOT=str(tmp_path / "state"),
+            CADD_FORGE_DEV_PLUGINS="demo:Producer",
+        ),
+    )
+    tool = check_descriptor(client, "sample/echo")
+    data = b"hello"
+    handle = client.call(
+        "upload",
+        suffix=".txt",
+        data=base64.b64encode(data).decode(),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )["handle"]
+    params = dict(tool=tool["id"], descriptor=tool["descriptor_fingerprint"])
+    assert client.request("review", **params, inputs={"document": [handle, handle]})["error"]
+    assert client.request("review", **params, settings={"source": {"path": "untrusted"}})["error"]
+    inputs = {"document": [handle]}
+    if rewrite:
+        assert client.request("review", **params, inputs=inputs)["error"] == "changed_input_binding"
+        return
+    review = check_review(client, tool, inputs, {})
+    job = client.call(
+        "submit", key="nested", review=review["review"], fingerprint=review["fingerprint"]
+    )["job"]
+    for _ in range(20):
+        if client.call("status", job=job)["status"] == "COMPLETED":
+            break
+        time.sleep(0.25)
+    check_results(client, job, review["snapshot"], {"text": data})
