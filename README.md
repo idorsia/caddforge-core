@@ -1490,8 +1490,8 @@ stay running. The Python entry point for individual calls is
 3. For `validate`, `prepare` and `review` send the tool ID as `tool`, its current
    descriptor fingerprint as `descriptor`, editable `settings` and `inputs`
    mapping port names to ordered handle arrays. The built-in binder supports
-   file and files bindings. Producers implement `inspect_host_input(name, path,
-   index)` returning an inspected `Item`. Keep method settings free of paths,
+   file, files, value and values bindings. Inline values are ordered arrays of strings. A producer can expose a separate host_input_ports tuple for inline alternatives and private pipeline manifests. Producers implement `inspect_host_input(name, path,
+   index, settings)` returning an inspected `Item`. Keep method settings free of paths,
    executable commands and secrets. Report unsupported inputs explicitly.
 4. Show the returned snapshot for review. Send `submit` with precisely the
    returned `review` and `fingerprint` plus a fresh durable `key`. Persist these

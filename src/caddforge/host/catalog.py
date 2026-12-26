@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
 
 from caddforge.config import BaseConfig
+from caddforge.core.artifacts import InputPort
 from caddforge.core.port_semantics import Name
 from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import Registration, scan_tools
@@ -50,13 +51,18 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def host_inputs(plugin: Any) -> tuple[InputPort, ...]:
+    """Allow explicit inline alternatives without changing pipeline file staging."""
+    return tuple(getattr(plugin, "host_input_ports", getattr(plugin, "input_ports", ())))
+
+
 def _describe(
     registration: Registration, available: frozenset[str], provider: SetupService | None = None
 ) -> dict[str, Any]:
     tool = registration.tool
     plugin = tool.plugin
     model = tool.config_cls
-    inputs = tuple(getattr(plugin, "input_ports", ()))
+    inputs = host_inputs(plugin)
     outputs = tuple(getattr(plugin, "output_ports", ()))
     spec = getattr(plugin, "host_spec", None)
     issues = []
@@ -155,6 +161,8 @@ def _describe(
             blockers.extend(
                 f"missing:{name}" for name in sorted(set(capability.required) - available)
             )
+        if operation == "results" and capability and capability.required:
+            blockers.append("result_provider_required")
         if operation == "execution" and operations["setup"]:
             blockers.append("setup_blocked")
         operations[operation] = blockers

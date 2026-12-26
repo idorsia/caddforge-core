@@ -49,7 +49,7 @@ class Producer:
     host_spec=HostSpec(editable=("copies",),requirements=Requirements(planning=(),local=()),
         setup=Capabilities(),execution=Capabilities(),results=Capabilities())
 
-    def inspect_host_input(self,name,path,index):
+    def inspect_host_input(self,name,path,index,settings):
         return Item(format="txt",records=(str(index),))
 """
 
@@ -218,3 +218,115 @@ def test_cancel_and_lost_acknowledgement(tmp_path: Path) -> None:
     info.mkdir()
     (info / "METADATA").write_text("Name: changed\nVersion: 1\n")
     assert client.request("submit", **dict(request, key="another"))["error"] == "stale_review"
+
+
+def test_launch_failure_and_code_replacement(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(root),
+            "CADD_FORGE_DEV_PLUGINS": "failure:Producer",
+        },
+    )
+    module = tmp_path / "failure.py"
+    module.write_text(
+        PRODUCER
+        + """
+import subprocess
+def failed(*args,**kwargs):
+    raise OSError("test failure before launch")
+subprocess.Popen=failed
+"""
+    )
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    asset = client.call("upload", data="", sha256=hashlib.sha256(b"").hexdigest(), suffix=".txt")
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {"document": [asset["handle"]]},
+    }
+    review = client.call("review", **draft)
+    request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "failure"}
+    answer = client.call("submit", **request)
+    assert answer["phase"] == "preparation_failed"
+    assert client.call("status", job=answer["job"])["status"] == "FAILED"
+    assert client.call("submit", **request) == answer
+    module.write_text(PRODUCER)
+    assert client.request("submit", **dict(request, key="new"))["error"] == "stale_review"
+
+
+def test_order_and_persistence_boundary(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    module = tmp_path / "ordered.py"
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(root),
+            "CADD_FORGE_DEV_PLUGINS": "ordered:Producer",
+        },
+    )
+    module.write_text(
+        PRODUCER
+        + """
+from caddforge.host import Cardinality
+from pydantic import model_validator
+class Ordered(Config):
+    source: list[Path]
+    @model_validator(mode="after")
+    def reverse(self):
+        self.source.reverse()
+        return self
+Producer.config_cls=Ordered
+Producer.input_ports=(InputPort("document","file","source",semantics=InputSemantics("text",("txt",),
+    binding="files",ordered=True,items=Cardinality(1,None))),)
+"""
+    )
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    handles = [
+        client.call("upload", data="", sha256=hashlib.sha256(b"").hexdigest(), suffix=".txt")[
+            "handle"
+        ]
+        for _ in range(2)
+    ]
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {"document": handles},
+    }
+    assert client.request("review", **draft)["error"] == "changed_input_binding"
+    module.write_text(
+        PRODUCER
+        + """
+from caddforge.core.job import Job
+original=Job.save_metadata
+def interrupt(self,path):
+    if self.metadata.get("host_review"):
+        raise KeyboardInterrupt
+    return original(self,path)
+Job.save_metadata=interrupt
+"""
+    )
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    review = client.call(
+        "review",
+        tool=tool["id"],
+        descriptor=tool["descriptor_fingerprint"],
+        inputs={"document": handles[:1]},
+    )
+    request = {
+        "key": "interrupted",
+        "review": review["review"],
+        "fingerprint": review["fingerprint"],
+    }
+    import subprocess
+
+    import pytest
+
+    with pytest.raises(subprocess.CalledProcessError):
+        client.call("submit", **request)
+    assert client.request("submit", **request)["error"] == "submission_uncertain"

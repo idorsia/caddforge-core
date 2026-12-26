@@ -254,51 +254,61 @@ class LocalBackend(Backend):
         Returns:
             JobHandle: Handle for tracking the async job.
         """
-        run_dir = self._prepare_run_directory(job).resolve()
-        job.run_directory = run_dir
-        stdout_path = run_dir / "stdout.log"
-        stderr_path = run_dir / "stderr.log"
-        results_dir = run_dir / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
+        proc = None
+        try:
+            run_dir = self._prepare_run_directory(job).resolve()
+            job.run_directory = run_dir
+            stdout_path = run_dir / "stdout.log"
+            stderr_path = run_dir / "stderr.log"
+            results_dir = run_dir / "results"
+            results_dir.mkdir(parents=True, exist_ok=True)
 
-        payload_path = (run_dir / "local_payload.pkl").resolve()
-        try:  # pragma: no cover
-            import cloudpickle as pickle  # type: ignore
-        except Exception:  # pragma: no cover
-            import pickle  # type: ignore
+            payload_path = (run_dir / "local_payload.pkl").resolve()
+            try:  # pragma: no cover
+                import cloudpickle as pickle  # type: ignore
+            except Exception:  # pragma: no cover
+                import pickle  # type: ignore
 
-        job.backend = self.name
-        begin_attempt(job)
-        payload = {
-            "job": job.to_metadata_dict(),
-            "run_callable": run_callable,
-            "registry_path": str(self.registry_path) if self.registry_path else None,
-            "registry_coordinator": bool(getattr(getattr(run_callable, "__self__", None), "registry_coordinator", False)),
-        }
-        with payload_path.open("wb") as handle:
-            pickle.dump(payload, handle)
+            job.backend = self.name
+            begin_attempt(job)
+            payload = {
+                "job": job.to_metadata_dict(),
+                "run_callable": run_callable,
+                "registry_path": str(self.registry_path) if self.registry_path else None,
+                "registry_coordinator": bool(getattr(getattr(run_callable, "__self__", None), "registry_coordinator", False)),
+            }
+            with payload_path.open("wb") as handle:
+                pickle.dump(payload, handle)
 
-        job.status = JobStatus.PENDING
-        job.save_metadata(run_dir / "metadata.json")
-        record_job(job, registry_path=self.registry_path)
+            job.status = JobStatus.PENDING
+            job.save_metadata(run_dir / "metadata.json")
+            record_job(job, registry_path=self.registry_path)
 
-        with stdout_path.open("w", encoding="utf-8") as out, stderr_path.open(
-            "w", encoding="utf-8"
-        ) as err:
-            proc = subprocess.Popen(
-                [
-                    self.python_executable,
-                    "-m",
-                    "caddforge.core.backends.slurm_runner",
-                    "--payload",
-                    str(payload_path),
-                ],
-                cwd=run_dir,
-                stdout=out,
-                stderr=err,
-                text=True,
-                start_new_session=True,
-            )
+            with stdout_path.open("w", encoding="utf-8") as out, stderr_path.open(
+                "w", encoding="utf-8"
+            ) as err:
+                proc = subprocess.Popen(
+                    [
+                        self.python_executable,
+                        "-m",
+                        "caddforge.core.backends.slurm_runner",
+                        "--payload",
+                        str(payload_path),
+                    ],
+                    cwd=run_dir,
+                    stdout=out,
+                    stderr=err,
+                    text=True,
+                    start_new_session=True,
+                )
+        except Exception as exc:
+            if proc is not None:
+                # A stream close failed after Popen returned. Preserve the live attempt.
+                raise
+            from ..lifecycle import JobPreparationError, persist_preparation_failure
+
+            persist_preparation_failure(job, exc, registry_path=self.registry_path)
+            raise JobPreparationError(job, exc) from exc
         save_handle(
             job,
             local_pid=proc.pid,

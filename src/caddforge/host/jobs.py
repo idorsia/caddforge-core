@@ -72,6 +72,8 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
             job.metadata["section"] = draft.tool.section
             if draft.provider:
                 draft.provider.prepared(draft.config, job, draft.snapshot["workbench"])
+
+        def committed(job: Job) -> None:
             intent.update(job_id=job.id, phase="prepared")
             atomic_write_json(path, intent)
 
@@ -85,12 +87,15 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
                 submission_cwd=root,
                 local_async=True,
                 prepared_job_callback=prepared,
+                prepared_job_committed=committed,
                 input_ports=getattr(draft.tool.plugin, "input_ports", ()),
             )
         except JobPreparationError as exc:
             intent.update(phase="preparation_failed", job_id=exc.job.id)
             atomic_write_json(path, intent)
             return {"job": exc.job.id, "phase": intent["phase"]}
+        except Exception as exc:
+            raise ProtocolError("submission_uncertain") from exc
         intent.update(phase="submitted")
         atomic_write_json(path, intent)
         return {"job": job.id, "phase": intent["phase"]}
@@ -102,7 +107,8 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError("no_committed_result")
     key = token(job.metadata["host_review"])
     snapshot = json.loads((root / "reviews" / f"{key}.json").read_text())["snapshot"]
-    if snapshot["descriptor"]["blockers"]["results"]:
+    descriptor = snapshot["descriptor"]
+    if descriptor["blockers"]["results"] or descriptor["spec"]["results"]["required"]:
         raise ProtocolError("result_integration_blocked")
     offset, limit = page(params)
     entries = [("metric", name) for name in sorted(result.metrics)]
@@ -175,4 +181,10 @@ def job_action(root: Path, method: str, params: dict[str, Any]) -> dict[str, Any
             "text": data.decode(errors="replace"),
             "next": offset + len(data),
         }
-    return {"job": job.id, "status": job.status.value, "recovery": ["reconcile_submission"]}
+    return {
+        "job": job.id,
+        "status": job.status.value,
+        "recovery": []
+        if job.status in TERMINAL
+        else [{"method": "submit", "requires": "identical_request"}],
+    }

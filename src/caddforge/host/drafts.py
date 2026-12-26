@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import platform
 import sys
 from dataclasses import dataclass
@@ -12,12 +13,13 @@ from typing import Any
 from pydantic import BaseModel
 
 from caddforge.config import BaseConfig
+from caddforge.core.filesystem import file_sha256
 from caddforge.core.tool import ToolSpec
 from caddforge.plugins import scan_tools
 
 from .assets import Assets, ProtocolError
 from .bindings import Item, validate_bindings
-from .catalog import _describe, fingerprint
+from .catalog import _describe, fingerprint, host_inputs
 from .readiness import readiness
 from .services import SetupService, service
 
@@ -44,10 +46,16 @@ def _paths(value: Any) -> set[Path]:
     return set()
 
 
-def environment() -> str:
+def environment(tool: ToolSpec, distribution: str | None) -> str:
     """Bind reviews to interpreter and installed distributions, including upgrades."""
     packages = sorted((d.name or "", d.version or "") for d in metadata.distributions())
-    return fingerprint([sys.executable, sys.version, platform.machine(), packages])
+    files = {
+        Path(inspect.getfile(cls)).resolve()
+        for cls in (type(tool.plugin), tool.workflow_cls, tool.config_cls)
+    }
+    sources = {str(path): file_sha256(path) for path in files}
+    record = metadata.distribution(distribution).read_text("RECORD") if distribution else None
+    return fingerprint([sys.executable, sys.version, platform.machine(), packages, sources, record])
 
 
 def prepare(
@@ -79,7 +87,7 @@ def prepare(
     bindings = params.get("inputs", {})
     if not isinstance(values, dict) or values.keys() - set(spec.editable):
         raise ProtocolError("unmanaged_setting")
-    ports = {port.name: port for port in getattr(tool.plugin, "input_ports", ())}
+    ports = {port.name: port for port in host_inputs(tool.plugin)}
     if not isinstance(bindings, dict) or bindings.keys() - ports.keys():
         raise ProtocolError("unknown_input")
     data = dict(values)
@@ -90,24 +98,31 @@ def prepare(
     for name, handles in bindings.items():
         port = ports[name]
         binding = port.semantics.binding
-        if binding not in ("file", "files") or port.config_field in data:
+        if binding not in ("file", "files", "value", "values") or port.config_field in data:
             raise ProtocolError("provider_binding_required")
         if not isinstance(handles, list) or not handles:
             raise ProtocolError("invalid_binding")
-        paths = []
+        bound = []
         items[name] = []
         evidence[name] = []
         inspect = getattr(tool.plugin, "inspect_host_input", None)
         if not callable(inspect):
             raise ProtocolError("input_inspection_required")
         for index, handle in enumerate(handles):
-            path, manifest = assets.resolve(handle)
-            item = Item.model_validate(inspect(name, path, index))
-            evidence[name].append({"asset": manifest, "item": item.model_dump(mode="json")})
-            allowed.add(path)
-            paths.append(path)
+            if binding in ("file", "files"):
+                value, manifest = assets.resolve(handle)
+                allowed.add(value)
+                source = {"asset": manifest}
+            else:
+                if not isinstance(handle, str):
+                    raise ProtocolError("invalid_inline_value")
+                value = handle
+                source = {"value": value}
+            item = Item.model_validate(inspect(name, value, index, dict(values)))
+            evidence[name].append({**source, "item": item.model_dump(mode="json")})
+            bound.append(value)
             items[name].append(item)
-        data[port.config_field] = paths if binding == "files" else paths[0]
+        data[port.config_field] = bound if binding in ("files", "values") else bound[0]
     try:
         validate_bindings(tuple(ports.values()), items)
     except ValueError as exc:
@@ -119,14 +134,17 @@ def prepare(
         config, details = provider.validate(payload)
     else:
         config = tool.config_cls.model_validate(payload)
-    if any(getattr(config, k) != v for k, v in policy) or _paths(config) - allowed - {
-        policy.registry_path
-    }:
+    for port in ports.values():
+        field = port.config_field
+        if field in data and getattr(config, field) != data[field]:
+            raise ProtocolError("changed_input_binding")
+    scientific = {name: value for name, value in config if name not in BaseConfig.model_fields}
+    if any(getattr(config, k) != v for k, v in policy) or _paths(scientific) - allowed:
         raise ProtocolError("compute_policy_violation")
     normalized = config.model_dump(mode="json", include=set(spec.editable))
     snapshot = {
         "descriptor": descriptor,
-        "environment": environment(),
+        "environment": environment(tool, registration.provider.distribution),
         "inputs": evidence,
         "settings": normalized,
         "compute": "local",
