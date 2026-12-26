@@ -346,3 +346,199 @@ def test_unacknowledged_stage_cannot_be_mistaken_for_monitorable_work(tmp_path, 
         "no acknowledged backend handle" in blocker for task in tasks for blocker in task.blockers
     )
     assert not any(task.action == "monitor existing stage" for task in tasks)
+
+
+def table_fixture(tmp_path, monkeypatch, *, fail=False, pause=False):
+    """Filter a CSV, then run a real local copy worker per retained row."""
+    cfg, _ = fixture(tmp_path, monkeypatch)
+    module = tmp_path / "modules/synthetic_tables.py"
+    module.write_text(
+        TOY.replace("copy.txt", "copy.csv")
+        .replace("import time", 'import time; (Path(job.run_directory)/"entered").touch()')
+        .replace(
+            "if self.config.fail_marker and",
+            "if job.metadata['shard_index'] == 1 and self.config.fail_marker and",
+        )
+    )
+    monkeypatch.setenv("CADD_FORGE_DEV_PLUGINS", "synthetic_tables:Tool")
+    source = tmp_path / "input.csv"
+    source.write_text("id,rank\nc,3\na,1\nb,2\n")
+    settings = {}
+    if fail:
+        settings["fail_marker"] = str(tmp_path / "failed-once")
+    if pause:
+        settings["wait_marker"] = str(tmp_path / "release")
+    cfg.pipeline = PipelineSpec.model_validate(
+        {
+            "defaults": {
+                "registry_path": str(cfg.registry_path),
+                "run_directory": str(tmp_path / "blocking"),
+            },
+            "stages": [
+                {
+                    "id": "select",
+                    "type": "filter.tabular",
+                    "config": {"input_path": str(source), "sort_by": "rank", "top_n": 2},
+                },
+                {
+                    "id": "split",
+                    "tool": "synthetic/copy",
+                    "config": settings,
+                    "inputs": {"source": "select.filtered_table"},
+                    "scatter": {"by": "source", "strategy": "csv", "chunk_size": 1},
+                },
+            ],
+        }
+    )
+    return cfg, PipelineWorkflow(cfg)
+
+
+def test_detached_table_matches_blocking(tmp_path, monkeypatch):
+    from caddforge.pipeline.executor import PipelineExecutor
+
+    cfg, workflow = table_fixture(tmp_path, monkeypatch)
+    blocking = PipelineExecutor(cfg.pipeline.model_copy(deep=True)).run()
+    job = workflow.submit(local_async=False)
+    result = load_result_for_job(job)
+    assert result.status == JobStatus.COMPLETED, result.to_dict()
+    manifest = json.loads(result.paths["artifact_manifest"].read_text())
+    reduced = manifest["artifacts"]["split.copy"]
+    assert Path(reduced["path"]).read_bytes() == blocking.artifacts["split.copy"].path.read_bytes()
+    assert Path(reduced["path"]).read_text().splitlines() == ["id,rank", "a,1", "b,2"]
+    assert len(reduced["paths"]) == 2
+
+
+def test_detached_parallel_table_cancellation(tmp_path, monkeypatch):
+    from caddforge.config import BaseConfig
+    from caddforge.core.job_control import cancel_workflow_job
+
+    cfg, workflow = table_fixture(tmp_path, monkeypatch, pause=True)
+    parent = workflow.submit(local_async=True)
+    try:
+        for _ in range(160):
+            current = get_job(parent.id, registry_path=cfg.registry_path)
+            children = [
+                get_job(key, registry_path=cfg.registry_path)
+                for key in current.metadata["child_job_ids"]
+            ]
+            active = [
+                job for job in children if job and (Path(job.run_directory) / "entered").exists()
+            ]
+            if len(active) == 2:
+                break
+            time.sleep(0.05)
+        cancel_workflow_job(current, BaseConfig(registry_path=cfg.registry_path))
+        assert len(active) == 2
+        assert len(children) == 3
+        for child in active:
+            assert get_job(child.id, registry_path=cfg.registry_path).status == JobStatus.CANCELLED
+        assert get_job(parent.id, registry_path=cfg.registry_path).status == JobStatus.CANCELLED
+        assert not (parent.run_directory / "stages/split/reduced").exists()
+    finally:
+        (tmp_path / "release").touch()
+
+
+def test_partial_scatter_retry(tmp_path, monkeypatch):
+    cfg, workflow = table_fixture(tmp_path, monkeypatch, fail=True)
+    parent = workflow.submit(local_async=False)
+    assert load_result_for_job(parent).status == JobStatus.FAILED
+    journal = parent.run_directory / "pipeline-stages.json"
+    before = json.loads(journal.read_text())
+    assert before["split"]["shards"]["0"]["outputs"]
+    assert not (parent.run_directory / "stages/split/reduced").exists()
+    args = dict(registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+    review = wait_stopped(lambda: plan_job_resume(parent, **args))
+    assert review.eligible, review.blockers
+    resumed = resume_recorded_job(
+        parent,
+        **args,
+        expected_fingerprint=review.fingerprint,
+        idempotency_key="retry-stopped-shard",
+        local_async=False,
+    )
+    result = load_result_for_job(resumed)
+    assert result.status == JobStatus.COMPLETED, result.to_dict()
+    after = json.loads(journal.read_text())
+    assert after["select"] == before["select"]
+    assert after["split"]["shards"]["0"] == before["split"]["shards"]["0"]
+    assert after["split"]["shards"]["1"]["job_id"] == before["split"]["shards"]["1"]["job_id"]
+    assert after["split"]["phase"] == "completed"
+    assert (parent.run_directory / "stages/split/reduced/copy.csv").read_text().splitlines() == [
+        "id,rank",
+        "a,1",
+        "b,2",
+    ]
+
+
+@pytest.mark.parametrize("mutation", ["output", "split", "unknown", "foreign"])
+def test_scatter_recovery_rejects_changed_evidence(tmp_path, monkeypatch, mutation):
+    cfg, workflow = table_fixture(tmp_path, monkeypatch, fail=True)
+    parent = workflow.submit(local_async=False)
+    root = parent.run_directory
+    journal = root / "pipeline-stages.json"
+    record = json.loads(journal.read_text())
+    stage = record["split"]
+    first = stage["shards"]["0"]
+    if mutation == "unknown":
+        stage["shards"]["1"] = {"phase": "submitting"}
+        journal.write_text(json.dumps(record))
+    elif mutation == "foreign":
+        first["job_id"] = record["select"]["job_id"]
+        journal.write_text(json.dumps(record))
+    else:
+        path = next(
+            Path(p)
+            for p in (first["outputs"] if mutation == "output" else first["inputs"])
+            if p.endswith(".csv")
+        )
+        path.write_text("changed")
+    args = dict(registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+    if mutation in {"unknown", "foreign"}:
+        plan = plan_job_resume(parent, **args)
+        assert not plan.eligible and any("scatter" in s.lower() for s in plan.blockers)
+        return
+    plan = wait_stopped(lambda: plan_job_resume(parent, **args))
+    if plan.eligible:
+        resumed = resume_recorded_job(
+            parent,
+            **args,
+            expected_fingerprint=plan.fingerprint,
+            idempotency_key="reject-stale-shard",
+            local_async=False,
+        )
+        result = load_result_for_job(resumed)
+        assert result.status == JobStatus.FAILED and "changed" in result.metrics["error"]
+    else:
+        assert any("changed" in s for s in plan.blockers)
+    assert not (root / "stages/split/reduced").exists()
+
+
+def test_resume_monitors_both_live_shards(tmp_path, monkeypatch):
+    cfg, workflow = table_fixture(tmp_path, monkeypatch, pause=True)
+    cfg.wait_timeout_seconds = 1
+    parent = workflow.submit(local_async=False)
+    try:
+        assert load_result_for_job(parent).status == JobStatus.FAILED
+        args = dict(registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+        journal = parent.run_directory / "pipeline-stages.json"
+        before = json.loads(journal.read_text())["split"]["shards"]
+        assert len(before) == 2
+        review = wait_stopped(lambda: plan_job_resume(parent, **args))
+        assert review.eligible, review.blockers
+        assert sum(task.action == "monitor existing shard" for task in review.tasks) == 2
+        resumed = resume_recorded_job(
+            parent,
+            **args,
+            expected_fingerprint=review.fingerprint,
+            idempotency_key="monitor-live-shards",
+        )
+        (tmp_path / "release").touch()
+        end = wait_for_stage(resumed, cfg.registry_path, terminal=True)
+        assert end.status == JobStatus.COMPLETED, load_result_for_job(end).to_dict()
+        after = json.loads(journal.read_text())["split"]["shards"]
+        assert [row["job_id"] for row in before.values()] == [
+            row["job_id"] for row in after.values()
+        ]
+        assert len(end.metadata["child_job_ids"]) == 3
+    finally:
+        (tmp_path / "release").touch()

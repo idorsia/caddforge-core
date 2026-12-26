@@ -289,23 +289,7 @@ class PipelineExecutor:
             raise ValueError(
                 f"Scatter field '{scatter_field}' is missing from stage '{stage.id}' config."
             )
-        shard_dir = Path(self.pipeline_job.run_directory) / "stages" / stage.id / "shards"
-        shard_values = self._scatter_values(
-            raw_config[scatter_field],
-            target_dir=shard_dir,
-            config_cls=tool_spec.config_cls,
-            config_field=scatter_field,
-            chunks=stage.scatter.chunks,
-            chunk_size=stage.scatter.chunk_size,
-            strategy=stage.scatter.strategy,
-            split_contract=split_contract,
-        )
-        scatter_manifest = self._write_scatter_manifest(
-            stage=stage,
-            plugin=tool_spec.plugin,
-            scatter_field=scatter_field,
-            shard_values=shard_values,
-        )
+        shard_values, scatter_manifest = self._plan_scatter(stage, raw_config, tool_spec, split_contract)
         scatter_metadata = {
             "scatter_field": scatter_field,
             **({"scatter_manifest": str(scatter_manifest)} if scatter_manifest is not None else {}),
@@ -388,6 +372,35 @@ class PipelineExecutor:
             )
         finally:
             self._cleanup_gz_boundaries(boundary_states, scratch_root)
+
+    def _plan_scatter(
+        self,
+        stage: PipelineStageSpec,
+        raw_config: dict[str, Any],
+        tool_spec,
+        split_contract: SplitContract | None,
+    ) -> tuple[list[Any], Path | None]:
+        """Split and publish provenance once before the first shard starts."""
+        assert stage.scatter is not None
+        scatter_field = stage.scatter.by
+        shard_dir = Path(self.pipeline_job.run_directory) / "stages" / stage.id / "shards"
+        shard_values = self._scatter_values(
+            raw_config[scatter_field],
+            target_dir=shard_dir,
+            config_cls=tool_spec.config_cls,
+            config_field=scatter_field,
+            chunks=stage.scatter.chunks,
+            chunk_size=stage.scatter.chunk_size,
+            strategy=stage.scatter.strategy,
+            split_contract=split_contract,
+        )
+        scatter_manifest = self._write_scatter_manifest(
+            stage=stage,
+            plugin=tool_spec.plugin,
+            scatter_field=scatter_field,
+            shard_values=shard_values,
+        )
+        return shard_values, scatter_manifest
 
     def _submit_scatter_shard(self, stage, index, workflow, cfg, **kwargs):
         """Submission seam shared with durable scatter recovery."""

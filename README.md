@@ -1257,12 +1257,19 @@ its selected backend. All stages are registered, owned children, including tools
 that create their own graphs. Use normal status, logs, cancellation and reviewed
 resume helpers on the parent. Exports include verified descendants under one parent.
 
-This initial durable mode accepts unscattered tool stages only. Use the existing
-blocking `PipelineExecutor` / `run_pipeline` for built-in and scatter/reduce stages;
-their behavior is unchanged. Compute belongs in per-stage configs or pipeline
-defaults, not the coordinator. `PipelineRunConfig` exposes polling/monitoring timeout
-and backend options for controllers; a monitoring timeout leaves scientific jobs
-registered for reattachment. It does not cancel or retry scientific work implicitly.
+Detached pipelines support built-in stages and legacy file or path scatter
+(unreleased). For example, use `filter.tabular` to select rows, bind its
+`filtered_table` output to a tool input and set `scatter: {by: source, chunk_size: 100, strategy: csv}`
+when the input maps to the `source` configuration field. The coordinator retains
+the split plan and checksums, submits local shards asynchronously before waiting,
+and reduces their committed results in shard order. Choose the chunk count with
+available local resources in mind. Tool-declared distribution continues to use
+its own scheduling policy when a scatter submission mode is set.
+
+Use the parent job for cancellation and recovery. An unacknowledged shard or
+changed retained file blocks reuse. Legacy runs without a verified split plan
+cannot safely resume scatter. Compute belongs in per-stage configs or pipeline
+defaults. A monitoring timeout leaves scientific jobs registered for reattachment.
 
 The stage journal preserves submission acknowledgement and artifact/input checksums.
 Explicit recovery can reattach to known live stages, reuse verified completed stages,
