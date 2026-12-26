@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import importlib
+import logging
 import os
+from collections.abc import Iterable
+from dataclasses import dataclass
 from importlib import metadata
 from importlib.metadata import EntryPoint
-from typing import Dict, Iterable, List
 
-from caddforge.core.tool import ToolPlugin, ToolSpec
+from caddforge.core.tool import ToolSpec
 
 
 def _iter_tool_entry_points() -> Iterable[EntryPoint]:
@@ -23,81 +24,81 @@ def _iter_tool_entry_points() -> Iterable[EntryPoint]:
     return entry_points.get("caddforge.tools", [])
 
 
-def _iter_dev_plugins() -> List[ToolPlugin]:
-    """Allow loading plugins from env var for dev/editable workflows.
+@dataclass(frozen=True)
+class Provider:
+    """Origin of one installed or development registration."""
 
-    Returns:
-        list[ToolPlugin]: Loaded plugin instances from the dev env override.
-    """
-    raw = os.environ.get("CADD_FORGE_DEV_PLUGINS")
-    if not raw:
-        return []
-
-    plugins: List[ToolPlugin] = []
-    for item in raw.split(","):
-        target = item.strip()
-        if not target:
-            continue
-        module_name, _, attr = target.partition(":")
-        if not module_name or not attr:
-            raise ValueError(f"Invalid dev plugin spec '{target}', expected module:attribute.")
-        module = importlib.import_module(module_name)
-        plugin_obj = getattr(module, attr)
-        plugins.append(_coerce_plugin(plugin_obj))
-    return plugins
+    entry_point: str
+    distribution: str | None = None
+    version: str | None = None
 
 
-def _coerce_plugin(plugin_obj) -> ToolPlugin:
-    """Instantiate plugin classes if needed.
+@dataclass(frozen=True)
+class Diagnostic:
+    """Portable failure detail excluding local paths and exception messages."""
 
-    Args:
-        plugin_obj: Plugin instance or class.
-
-    Returns:
-        ToolPlugin: Instantiated plugin.
-    """
-    if isinstance(plugin_obj, type):
-        return plugin_obj()  # type: ignore[call-arg]
-    return plugin_obj
+    code: str
+    provider: Provider
+    tool_id: str | None = None
+    error_type: str | None = None
 
 
-def discover_tools() -> Dict[str, Dict[str, ToolSpec]]:
-    """Discover installed tools via Python entry points or env override.
+@dataclass(frozen=True)
+class Registration:
+    """An unambiguous tool and its provenance."""
 
-    Returns a nested mapping: {section: {tool_name: ToolSpec}}.
-    """
-    tools: Dict[str, Dict[str, ToolSpec]] = {}
+    tool: ToolSpec
+    provider: Provider
 
-    def _register(plugin_obj) -> None:
-        """Register a plugin instance into the section mapping.
 
-        Args:
-            plugin_obj: Plugin instance to register.
-        """
+def _providers() -> Iterable[EntryPoint]:
+    yield from _iter_tool_entry_points()
+    for target in os.environ.get("CADD_FORGE_DEV_PLUGINS", "").split(","):
+        if target.strip():
+            yield EntryPoint(name=target.strip(), value=target.strip(), group="caddforge.tools")
+
+
+def scan_tools() -> tuple[dict[str, Registration], list[Diagnostic]]:
+    """Isolate provider failures and quarantine every claim to a duplicate ID."""
+    claims: dict[str, list[Provider]] = {}
+    tools: dict[str, Registration] = {}
+    diagnostics: list[Diagnostic] = []
+    for entry in _providers():
+        provider = Provider(entry.name)
+        key = None
         try:
-            section = getattr(plugin_obj, "section", plugin_obj.name)
-            name = plugin_obj.name
-            config_cls = plugin_obj.config_cls
-            workflow_cls = plugin_obj.workflow_cls
-        except AttributeError as exc:
-            raise ValueError("Plugin is missing required attributes.") from exc
+            dist = getattr(entry, "dist", None)
+            if dist is not None:
+                provider = Provider(entry.name, dist.name, dist.version)
+            plugin = entry.load()
+            if isinstance(plugin, type):
+                plugin = plugin()
+            name = plugin.name
+            section = getattr(plugin, "section", name)
+            if any(not isinstance(x, str) or not x.strip() or "/" in x for x in (section, name)):
+                raise ValueError("Invalid tool ID")
+            key = f"{section}/{name}"
+            claims.setdefault(key, []).append(provider)
+            spec = ToolSpec(section, name, plugin.config_cls, plugin.workflow_cls, plugin)
+            tools[key] = Registration(spec, provider)
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - isolate third-party providers
+            diagnostics.append(Diagnostic("provider_failed", provider, key, type(exc).__name__))
+    for key, providers in claims.items():
+        if len(providers) > 1:
+            tools.pop(key, None)
+            diagnostics.extend(Diagnostic("duplicate_id", origin, key) for origin in providers)
+    return tools, diagnostics
 
-        section_map = tools.setdefault(section, {})
-        section_map[name] = ToolSpec(
-            section=section,
-            name=name,
-            config_cls=config_cls,
-            workflow_cls=workflow_cls,
-            plugin=plugin_obj,
-        )
 
-    for entry_point in _iter_tool_entry_points():
-        plugin_obj = _coerce_plugin(entry_point.load())
-        _register(plugin_obj)
-
-    for plugin_obj in _iter_dev_plugins():
-        _register(plugin_obj)
-
+def discover_tools() -> dict[str, dict[str, ToolSpec]]:
+    """Return the traditional nested mapping of healthy tools for CLI and Python."""
+    registrations, diagnostics = scan_tools()
+    for issue in diagnostics:
+        logging.getLogger(__name__).warning("Tool discovery: %s", issue)
+    tools: dict[str, dict[str, ToolSpec]] = {}
+    for registration in registrations.values():
+        tool = registration.tool
+        tools.setdefault(tool.section, {})[tool.name] = tool
     return tools
 
 

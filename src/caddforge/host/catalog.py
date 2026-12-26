@@ -1,0 +1,162 @@
+"""Versioned, JSON-only views of installed tool registrations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_core import to_jsonable_python
+
+from caddforge.config import BaseConfig
+from caddforge.core.port_semantics import Name
+from caddforge.plugins import Registration, scan_tools
+
+PROTOCOL = (1, 0)
+
+
+class Capabilities(BaseModel):
+    """Feature identifiers scoped to one integration step."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    required: tuple[Name, ...] = ()
+    optional: tuple[Name, ...] = ()
+
+
+class HostSpec(BaseModel):
+    """Explicit producer opt-in. Only listed method fields are client-editable."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    contract: int = Field(default=1, strict=True)
+    visibility: Literal["public", "internal"] = "public"
+    operation: Literal["batch", "session", "coordinator"] = "batch"
+    editable: tuple[Name, ...] = ()
+    setup: Capabilities | None = None
+    execution: Capabilities | None = None
+    results: Capabilities | None = None
+
+
+def fingerprint(value: Any) -> str:
+    """Hash canonical JSON, refusing nonfinite numeric defaults."""
+    data = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _describe(registration: Registration, available: frozenset[str]) -> dict[str, Any]:
+    tool = registration.tool
+    plugin = tool.plugin
+    model = tool.config_cls
+    inputs = tuple(getattr(plugin, "input_ports", ()))
+    outputs = tuple(getattr(plugin, "output_ports", ()))
+    spec = getattr(plugin, "host_spec", None)
+    issues = []
+    if spec is None:
+        issues.append("missing_contract")
+    elif getattr(spec, "contract", None) != 1:
+        issues.append("unsupported_contract")
+        spec = None
+    elif not isinstance(spec, HostSpec):
+        raise ValueError("Invalid contract")
+    fields = model.model_fields
+    bound = {port.config_field for port in inputs}
+    destinations = {port.config_field for port in outputs if port.config_field}
+    managed = set(BaseConfig.model_fields)
+    editable = set(spec.editable) if spec else set()
+    if (editable | bound | destinations) - fields.keys() or (
+        editable & (managed | bound | destinations)
+        or bound & (managed | destinations)
+        or destinations & managed
+    ):
+        issues.append("invalid_ownership")
+    if any(len({p.name for p in ports}) != len(ports) for ports in (inputs, outputs)):
+        issues.append("duplicate_port")
+    if any(p.semantics is None for p in inputs):
+        issues.append("missing_input_semantics")
+    if any(p.semantics is None for p in outputs):
+        issues.append("missing_output_semantics")
+    ownership = {}
+    defaults = {}
+    for name, field in fields.items():
+        ownership[name] = (
+            "host"
+            if name in managed or name in destinations
+            else "input"
+            if name in bound
+            else "client"
+            if name in editable
+            else "producer"
+        )
+        if field.is_required():
+            continue
+        if getattr(field, "default_factory_takes_validated_data", False):
+            issues.append(f"dependent_default:{name}")
+            continue
+        defaults[name] = to_jsonable_python(field.get_default(call_default_factory=True))
+    contract = {
+        "protocol": list(PROTOCOL),
+        "spec": spec.model_dump(mode="json") if spec else None,
+        "schema": model.model_json_schema(by_alias=False),
+        "ownership": ownership,
+        "inputs": [asdict(port) for port in inputs],
+        "outputs": [asdict(port) for port in outputs],
+    }
+    descriptor = {
+        **contract,
+        "id": f"{tool.section}/{tool.name}",
+        "provider": asdict(registration.provider),
+        "defaults": defaults,
+        "contract_fingerprint": fingerprint(contract),
+        "issues": issues,
+    }
+    descriptor["descriptor_fingerprint"] = fingerprint(descriptor)
+    operations = {}
+    for operation in ("setup", "execution", "results"):
+        capability = getattr(spec, operation, None)
+        blockers = [
+            reason
+            for reason in issues
+            if reason != "missing_output_semantics" or operation == "results"
+        ]
+        if capability is None:
+            blockers.append("undeclared_operation")
+        else:
+            blockers.extend(
+                f"missing:{name}" for name in sorted(set(capability.required) - available)
+            )
+        if operation == "execution" and operations["setup"]:
+            blockers.append("setup_blocked")
+        operations[operation] = blockers
+    return {**descriptor, "blockers": operations}
+
+
+def catalog(*, available: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Discover healthy descriptors. A failed description remains visible by ID."""
+    registrations, failures = scan_tools()
+    diagnostics = [asdict(item) for item in failures]
+    tools = []
+    for key, registration in sorted(registrations.items()):
+        try:
+            tools.append(_describe(registration, available))
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - isolate third-party providers
+            provider = asdict(registration.provider)
+            tools.append(
+                {
+                    "id": key,
+                    "provider": provider,
+                    "issues": ["description_failed"],
+                    "blockers": {
+                        op: ["description_failed"] for op in ("setup", "execution", "results")
+                    },
+                }
+            )
+            diagnostics.append(
+                {
+                    "code": "description_failed",
+                    "tool_id": key,
+                    "provider": provider,
+                    "error_type": type(exc).__name__,
+                }
+            )
+    return {"protocol": list(PROTOCOL), "tools": tools, "diagnostics": diagnostics}
