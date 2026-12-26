@@ -59,6 +59,7 @@ def assess_records(
     known = associations or {}
     ids = Counter(row.derived_id for row in records)
     positions = Counter((row.artifact, row.position) for row in records)
+    counts = Counter(row.artifact for row in records)
     results = []
     for row in records:
         reasons = []
@@ -75,6 +76,12 @@ def assess_records(
         if positions[row.artifact, row.position] != 1:
             reasons.append("ambiguous_position")
         if semantics is not None:
+            if not semantics.items.accepts(len(counts)):
+                reasons.append("item_count")
+            if not semantics.records_per_item.accepts(counts[row.artifact]):
+                reasons.append("record_count")
+            if row.position > counts[row.artifact]:
+                reasons.append("position_out_of_range")
             if semantics.coordinate_frame and row.coordinate_frame != semantics.coordinate_frame:
                 reasons.append("coordinate_frame")
             if semantics.receptor and row.receptor_state not in known.get(semantics.receptor, ()):

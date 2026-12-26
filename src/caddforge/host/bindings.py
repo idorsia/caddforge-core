@@ -22,7 +22,7 @@ class Item(BaseModel):
 
 
 def _require_count(name: str, count: int, limits: Cardinality) -> None:
-    if count < limits.minimum or (limits.maximum is not None and count > limits.maximum):
+    if not limits.accepts(count):
         raise ValueError(f"{name}: invalid count {count}, expected {limits}")
 
 
@@ -50,11 +50,6 @@ def validate_bindings(ports: Sequence[InputPort], bindings: Mapping[str, Sequenc
                 if group in selected:
                     raise ValueError(f"{group}: mutually exclusive inputs")
                 selected.add(group)
-        if not items:
-            if port.required and not group:
-                raise ValueError(f"{port.name}: missing input")
-            continue
-        _require_count(port.name, len(items), spec.items)
         if spec.paired_group:
             keys = tuple(item.pair_id for item in items)
             if (
@@ -63,6 +58,11 @@ def validate_bindings(ports: Sequence[InputPort], bindings: Mapping[str, Sequenc
                 or pairs.setdefault(spec.paired_group, keys) != keys
             ):
                 raise ValueError(f"{port.name}: ambiguous or mismatched pairs")
+        if not items:
+            if port.required and not group:
+                raise ValueError(f"{port.name}: missing input")
+            continue
+        _require_count(port.name, len(items), spec.items)
         for item in items:
             if item.format not in spec.formats:
                 raise ValueError(f"{port.name}: unsupported format")

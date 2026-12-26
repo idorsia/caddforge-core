@@ -161,3 +161,67 @@ def test_trajectory_and_legacy() -> None:
             spec, (frame,), sources=frozenset({"s"}), associations={"top": frozenset({top})}
         )
         assert result.incorporable is allowed
+
+
+@pytest.mark.parametrize("field", ["source_ids", "receptor_state", "topology", "artifact"])
+def test_opaque_ids_are_never_trimmed(field: str) -> None:
+    data = {"artifact": "a", "position": 1, field: (" s ",) if field == "source_ids" else " s "}
+    with pytest.raises(ValueError):
+        Record.model_validate(data)
+    with pytest.raises(ValueError):
+        Item(format="dcd", records=("s",), pair_id="p ")
+
+
+def test_optional_pair_is_all_or_none() -> None:
+    spec = InputSemantics("segment", ("xtc",), paired_group="system")
+    ports = [InputPort(name, "file", name, required=False, semantics=spec) for name in ("a", "b")]
+    validate_bindings(ports, {})
+    for name in ("a", "b"):
+        with pytest.raises(ValueError, match="pairs"):
+            validate_bindings(ports, {name: [Item(format="xtc", records=("s",), pair_id="p")]})
+
+
+def test_limits_retain_conflicting_records() -> None:
+    rows = tuple(
+        Record(
+            artifact="sdf", position=i, identity="verified", source_ids=("s",), derived_id=str(i)
+        )
+        for i in (1, 2)
+    )
+    spec = OutputSemantics("products", "sdf", "structure")
+    for limits in (Cardinality(), Cardinality(3, 4)):
+        results = assess_records(
+            replace(spec, records_per_item=limits), rows, sources=frozenset({"s"})
+        )
+        assert tuple(a.record for a in results) == rows
+        assert all("record_count" in a.blockers for a in results)
+    for count in (1, 3):
+        results = assess_records(
+            replace(spec, items=Cardinality(count, count)),
+            (rows[0], rows[1].model_copy(update={"artifact": "other", "position": 1})),
+            sources=frozenset({"s"}),
+        )
+        assert all("item_count" in a.blockers for a in results)
+
+
+def test_frozen_trajectory_fixture() -> None:
+    import json
+    from pathlib import Path
+
+    from host_v1.client import interpret
+
+    payload = json.loads((Path(__file__).parent / "host_v1/trajectories.json").read_text())
+    semantics = TypeAdapter(OutputSemantics).validate_python(payload["semantics"])
+    rows = TypeAdapter(tuple[Record, ...]).validate_python(payload["records"])
+    results = assess_records(
+        semantics,
+        rows,
+        sources=frozenset({"s1", "s2"}),
+        associations={"top": frozenset({"t1", "t2"})},
+    )
+    retained, eligible = interpret(TypeAdapter(tuple[Association, ...]).dump_json(results).decode())
+    assert retained == [row.model_dump(mode="json") for row in rows]
+    assert [(r["artifact"], r["topology"], r["time"]) for r in eligible] == [
+        ("a", "t1", 0),
+        ("b", "t2", None),
+    ]

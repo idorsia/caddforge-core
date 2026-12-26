@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field, StringConstraints
 from pydantic.dataclasses import dataclass
 
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Name = Annotated[str, StringConstraints(strict=True, pattern=r"^\S([\s\S]*\S)?$")]
 _SCHEMA = ConfigDict(extra="forbid")
 
 
@@ -21,6 +21,10 @@ class Cardinality:
     def __post_init__(self) -> None:
         if self.maximum is not None and self.maximum < self.minimum:
             raise ValueError("Maximum must cover minimum")
+
+    def accepts(self, count: int) -> bool:
+        """Check an observed item or record count."""
+        return self.minimum <= count and (self.maximum is None or count <= self.maximum)
 
 
 @dataclass(frozen=True, config=_SCHEMA)

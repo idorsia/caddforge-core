@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from .port_semantics import InputSemantics, OutputSemantics
 from pathlib import Path
-from typing import Any, Literal, Iterator, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator, Literal
+
+from .port_semantics import InputSemantics, OutputSemantics
 
 
 class ArtifactKind(str, Enum):
