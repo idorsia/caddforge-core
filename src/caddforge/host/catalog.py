@@ -12,6 +12,7 @@ from pydantic_core import to_jsonable_python
 
 from caddforge.config import BaseConfig
 from caddforge.core.port_semantics import Name
+from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import Registration, scan_tools
 
 PROTOCOL = (1, 0)
@@ -76,6 +77,22 @@ def _describe(registration: Registration, available: frozenset[str]) -> dict[str
         issues.append("missing_input_semantics")
     if any(p.semantics is None for p in outputs):
         issues.append("missing_output_semantics")
+    # Version one binds canonical model keys only. Alias paths and choices can
+    # otherwise route client values into host-controlled fields.
+    if any(field.validation_alias not in (None, name) for name, field in fields.items()):
+        issues.append("unsupported_validation_alias")
+    for port in inputs:
+        if port.runtime_selector:
+            if selector_parts(port.runtime_selector)[0].removesuffix("[]") != port.config_field:
+                issues.append("invalid_selector")
+        elif port.semantics and port.semantics.binding == "selector":
+            issues.append("missing_selector")
+    for output in outputs:
+        topology = output.semantics.topology_port if output.semantics else None
+        if topology and not any(
+            port is not output and port.name == topology for port in (*inputs, *outputs)
+        ):
+            issues.append("missing_topology")
     ownership = {}
     defaults = {}
     for name, field in fields.items():
@@ -89,6 +106,8 @@ def _describe(registration: Registration, available: frozenset[str]) -> dict[str
             else "producer"
         )
         if field.is_required():
+            if spec and ownership[name] == "producer":
+                issues.append(f"unbound_required:{name}")
             continue
         if getattr(field, "default_factory_takes_validated_data", False):
             issues.append(f"dependent_default:{name}")
@@ -117,7 +136,8 @@ def _describe(registration: Registration, available: frozenset[str]) -> dict[str
         blockers = [
             reason
             for reason in issues
-            if reason != "missing_output_semantics" or operation == "results"
+            if reason not in {"missing_output_semantics", "missing_topology"}
+            or operation == "results"
         ]
         if capability is None:
             blockers.append("undeclared_operation")

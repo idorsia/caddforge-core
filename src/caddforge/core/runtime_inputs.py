@@ -77,7 +77,8 @@ def _set_member(value: Any, name: str, replacement: Any) -> None:
         setattr(value, name, replacement)
 
 
-def _selector_addresses(root: Any, selector: str) -> list[tuple[str | int, ...]]:
+def selector_parts(selector: str) -> list[str]:
+    """Validate runtime input syntax without constructing a configuration."""
     parts = selector.split(".")
     if not selector or any(not _SELECTOR_PART.fullmatch(part) for part in parts):
         raise ValueError(
@@ -85,6 +86,11 @@ def _selector_addresses(root: Any, selector: str) -> list[tuple[str | int, ...]]
             "segments, for example 'input_files[].path'."
         )
 
+    return parts
+
+
+def _selector_addresses(root: Any, selector: str) -> list[tuple[str | int, ...]]:
+    parts = selector_parts(selector)
     current: list[tuple[Any, tuple[str | int, ...]]] = [(root, ())]
     for part in parts:
         expand = part.endswith("[]")

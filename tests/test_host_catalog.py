@@ -113,3 +113,87 @@ def test_collisions_are_quarantined(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert (
         response.exit_code == 0 and "  - novel" not in response.stdout and "old" in response.stdout
     )
+
+
+def test_unusable_contracts_remain_discoverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import AliasChoices, AliasPath, Field, create_model
+
+    from caddforge.core import InputPort, OutputPort
+    from caddforge.host import InputSemantics, OutputSemantics
+
+    install(tmp_path, monkeypatch, ["Example"])
+    import unknown_provider as provider
+
+    def blockers() -> dict[str, list[str]]:
+        return next(
+            t["blockers"]
+            for t in catalog(available=frozenset({"review"}))["tools"]
+            if t["id"] == "sample/novel"
+        )
+
+    for alias in ("flag", AliasPath("flag", 0), AliasChoices("flag", "other")):
+        config = create_model(
+            "Aliased",
+            __base__=provider.Config,
+            slurm_setup_commands=(list[str], Field(default_factory=list, validation_alias=alias)),
+        )
+        monkeypatch.setattr(provider.Example, "config_cls", config)
+        assert "unsupported_validation_alias" in blockers()["execution"]
+    monkeypatch.setattr(provider.Example, "config_cls", provider.Config)
+    monkeypatch.setattr(
+        provider.Example,
+        "input_ports",
+        (
+            InputPort(
+                "s",
+                "file",
+                "source",
+                semantics=InputSemantics("table", ("csv",), binding="selector"),
+            ),
+        ),
+    )
+    assert "missing_selector" in blockers()["setup"]
+    monkeypatch.setattr(
+        provider.Example,
+        "output_ports",
+        (
+            OutputPort(
+                "xyz",
+                "file",
+                "xyz",
+                semantics=OutputSemantics("movie", "xtc", "trajectory", topology_port="none"),
+            ),
+        ),
+        raising=False,
+    )
+    assert "missing_topology" in blockers()["results"]
+
+
+def test_broken_metadata_and_unbound_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import create_model
+
+    install(tmp_path, monkeypatch, ["Example"])
+    import unknown_provider as provider
+
+    info = tmp_path / "malformed-1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: malformed\nVersion: 1\n")
+    (info / "entry_points.txt").write_text("[caddforge.tools]\nbad\n")
+    result = catalog(available=frozenset({"review"}))
+    assert discover(json.dumps(result))[0]["id"] == "sample/novel"
+    assert any(d["code"] == "invalid_metadata" for d in result["diagnostics"])
+    response = CliRunner().invoke(app, ["list-tools"])
+    assert response.exit_code == 0 and "novel" in response.stdout
+    monkeypatch.setattr(
+        provider.Example,
+        "config_cls",
+        create_model("Unbound", __base__=provider.Config, unknown=(str, ...)),
+    )
+    blocked = catalog(available=frozenset({"review"}))
+    assert not discover(json.dumps(blocked))
+    tool = next(t for t in blocked["tools"] if t["id"] == "sample/novel")
+    assert "unbound_required:unknown" in tool["blockers"]["setup"]

@@ -51,8 +51,21 @@ class Registration:
     provider: Provider
 
 
-def _providers() -> Iterable[EntryPoint]:
-    yield from _iter_tool_entry_points()
+def _providers(diagnostics: list[Diagnostic]) -> Iterable[EntryPoint]:
+    try:
+        entries = list(_iter_tool_entry_points())
+    except Exception:  # noqa: BLE001 - bad metadata can break aggregate discovery
+        entries = []
+        for dist in metadata.distributions():
+            provider = Provider("entry_points.txt")
+            try:
+                provider = Provider("entry_points.txt", dist.name, dist.version)
+                entries.extend(dist.entry_points.select(group="caddforge.tools"))
+            except Exception as exc:  # noqa: BLE001 - isolate unreadable distributions
+                diagnostics.append(
+                    Diagnostic("invalid_metadata", provider, error_type=type(exc).__name__)
+                )
+    yield from entries
     for target in os.environ.get("CADD_FORGE_DEV_PLUGINS", "").split(","):
         if target.strip():
             yield EntryPoint(name=target.strip(), value=target.strip(), group="caddforge.tools")
@@ -63,7 +76,7 @@ def scan_tools() -> tuple[dict[str, Registration], list[Diagnostic]]:
     claims: dict[str, list[Provider]] = {}
     tools: dict[str, Registration] = {}
     diagnostics: list[Diagnostic] = []
-    for entry in _providers():
+    for entry in _providers(diagnostics):
         provider = Provider(entry.name)
         key = None
         try:
