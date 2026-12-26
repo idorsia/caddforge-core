@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import importlib
+import logging
 import os
 from importlib import metadata
 from importlib.metadata import EntryPoint
-from typing import Any, Iterable, List, Protocol
+from typing import Any, Iterable, Protocol
 
 from .tools import GuiToolSpec
 
@@ -118,27 +118,12 @@ def _iter_gui_entry_points() -> Iterable[EntryPoint]:
     return entry_points.get("caddforge.gui_extensions", [])
 
 
-def _iter_dev_extensions() -> List[GuiExtension]:
-    """Load GUI extensions from env var for dev/editable workflows.
-
-    Returns:
-        list[GuiExtension]: Loaded GUI extension instances.
-    """
-    raw = os.environ.get("CADD_FORGE_DEV_GUI_EXTENSIONS")
-    if not raw:
-        return []
-    extensions: List[GuiExtension] = []
-    for item in raw.split(","):
-        target = item.strip()
-        if not target:
-            continue
-        module_name, _, attr = target.partition(":")
-        if not module_name or not attr:
-            raise ValueError(f"Invalid dev GUI extension spec '{target}', expected module:attribute.")
-        module = importlib.import_module(module_name)
-        plugin_obj = getattr(module, attr)
-        extensions.append(_coerce_extension(plugin_obj))
-    return extensions
+def _dev_entries() -> Iterable[EntryPoint]:
+    """Keep development and installed providers behind the same failure boundary."""
+    for raw in os.environ.get("CADD_FORGE_DEV_GUI_EXTENSIONS", "").split(","):
+        target = raw.strip()
+        if target:
+            yield EntryPoint(name=target, value=target, group="caddforge.gui_extensions")
 
 
 def _coerce_extension(plugin_obj: Any) -> GuiExtension:
@@ -155,7 +140,7 @@ def _coerce_extension(plugin_obj: Any) -> GuiExtension:
     return plugin_obj
 
 
-def discover_gui_extensions() -> list[GuiExtensionSpec]:
+def discover_gui_extensions(*, isolate_failures: bool = False) -> list[GuiExtensionSpec]:
     """Discover installed GUI extensions via entry points or env override.
 
     Returns:
@@ -187,11 +172,12 @@ def discover_gui_extensions() -> list[GuiExtensionSpec]:
             raise ValueError("GUI extension is missing required attributes.") from exc
         specs.append(spec)
 
-    for entry_point in _iter_gui_entry_points():
-        plugin_obj = _coerce_extension(entry_point.load())
-        _register(plugin_obj)
-
-    for plugin_obj in _iter_dev_extensions():
-        _register(plugin_obj)
+    for entry_point in (*_iter_gui_entry_points(), *_dev_entries()):
+        try:
+            _register(_coerce_extension(entry_point.load()))
+        except (Exception, SystemExit):
+            if not isolate_failures:
+                raise
+            logging.getLogger(__name__).warning("Skipping unavailable GUI extension %s", entry_point.name)
 
     return specs
