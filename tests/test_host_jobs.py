@@ -135,7 +135,7 @@ def test_required_workbench(tmp_path: Path) -> None:
             "PYTHONPATH": str(tmp_path),
             "CADDFORGE_HOST_ROOT": str(tmp_path / "state"),
             "CADD_FORGE_DEV_PLUGINS": "demo:Producer",
-            "CADD_FORGE_DEV_GUI_EXTENSIONS": "demo:Extension",
+            "CADD_FORGE_DEV_GUI_EXTENSIONS": "nonexistent_provider:Broken,demo:Extension",
         },
     )
     (tmp_path / "demo.py").write_text(
@@ -161,7 +161,9 @@ class Extension:
         assert "setup_blocked" in tool["blockers"]["execution"]
         return
     assert tool["workbench"]["groups"][0]["fields"] == ["copies"]
-    data = b"hello"
+    original = tmp_path / "original.txt"
+    original.write_bytes(b"hello")
+    data = original.read_bytes()
     asset = client.call(
         "upload",
         data=base64.b64encode(data).decode(),
@@ -175,7 +177,28 @@ class Extension:
         inputs={"document": [asset["handle"]]},
         settings={"copies": 2},
     )
+    original.unlink()
     assert result["snapshot"]["workbench"]["review"] == {"copies": 2}
+    invalid = client.request(
+        "review",
+        tool=tool["id"],
+        descriptor=tool["descriptor_fingerprint"],
+        inputs={"document": [asset["handle"]]},
+        settings={"copies": "invalid"},
+    )
+    assert invalid["error"] == "validation_failed"
+    assert invalid["fields"][0]["loc"] == ["copies"]
+    job = client.call(
+        "submit", review=result["review"], fingerprint=result["fingerprint"], key="workbench"
+    )["job"]
+    for _ in range(20):
+        status = client.call("status", job=job)["status"]
+        if status not in ("PENDING", "RUNNING"):
+            break
+        time.sleep(0.1)
+    assert status == "COMPLETED"
+    output = client.call("results", job=job)["rows"][-1]["asset"]
+    assert base64.b64decode(client.call("download", handle=output["handle"])["data"]) == data * 2
 
 
 def test_cancel_and_lost_acknowledgement(tmp_path: Path) -> None:
@@ -369,3 +392,46 @@ def test_contended_attempt_preserves_committed_result(tmp_path: Path) -> None:
         LocalBackend(async_mode=True, registry_path=registry).submit(job, print)
     result = load_result_for_job(job)
     assert result.status == JobStatus.COMPLETED and result.metrics == {"count": 3}
+
+
+def test_inline_record_validation(tmp_path: Path) -> None:
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(tmp_path / "state"),
+            "CADD_FORGE_DEV_PLUGINS": "items:Producer",
+        },
+    )
+    (tmp_path / "items.py").write_text(
+        PRODUCER
+        + """
+from caddforge.host import Cardinality
+class Inline(Config):
+    source: list[str]
+Producer.config_cls=Inline
+Producer.host_input_ports=(InputPort("texts","text","source",
+    semantics=InputSemantics("text",("txt",),binding="values",ordered=True,items=Cardinality(1,None))),)
+def inspect(self,name,value,index,settings):
+    if not value:
+        raise ValueError("Unsafe internal detail")
+    return Item(format="txt",records=(str(index),))
+Producer.inspect_host_input=inspect
+"""
+    )
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {"texts": ["a", "", "c"]},
+    }
+    response = client.request("validate", **draft)
+    assert response["fields"] == [{"loc": ["inputs", "texts", 1], "type": "invalid_record"}]
+    assert "internal" not in json.dumps(response)
+    draft["inputs"]["texts"][1] = "b"
+    assert [v["value"] for v in client.call("prepare", **draft)["inputs"]["texts"]] == [
+        "a",
+        "b",
+        "c",
+    ]
