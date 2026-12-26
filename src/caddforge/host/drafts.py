@@ -19,7 +19,7 @@ from caddforge.core.filesystem import file_sha256
 from caddforge.core.tool import ToolSpec
 from caddforge.plugins import scan_tools
 
-from .assets import Assets, ProtocolError
+from .assets import Assets, ProtocolError, issued_result
 from .bindings import Item, validate_bindings
 from .catalog import _describe, fingerprint, host_inputs
 from .readiness import readiness
@@ -118,7 +118,7 @@ def prepare(
                     source_info = manifest.get("producer")
                     if (
                         not isinstance(source_info, dict)
-                        or not source_info.get("job")
+                        or not issued_result(root, handle, manifest)
                         or source_info.get("sha256") != manifest["sha256"]
                         or not any(
                             source_info.get("tool") == rule.tool

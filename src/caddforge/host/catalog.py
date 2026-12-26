@@ -35,7 +35,7 @@ class RetainedSource(BaseModel):
     """Allow an exact installed producer and committed result path key."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-    tool: Name = Field(pattern=r"^[^/\s]+/[^/\s]+$")
+    tool: str = Field(strict=True, pattern=r"^[^/\s]+/[^/\s]+$")
     result_path_key: Name
 
 
@@ -88,7 +88,16 @@ def _describe(
     bound = {port.config_field for port in inputs}
     if spec and spec.retained_inputs:
         files = {p.name for p in inputs if p.semantics and p.semantics.binding in ("file", "files")}
-        if spec.retained_inputs.keys() - files or not all(spec.retained_inputs.values()):
+        ambiguous = any(
+            sum(other.config_field == port.config_field for other in inputs) != 1
+            for port in inputs
+            if port.name in spec.retained_inputs
+        )
+        if (
+            ambiguous
+            or spec.retained_inputs.keys() - files
+            or not all(spec.retained_inputs.values())
+        ):
             issues.append("invalid_retained_inputs")
     destinations = {port.config_field for port in outputs if port.config_field}
     managed = set(BaseConfig.model_fields)

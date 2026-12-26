@@ -8,11 +8,12 @@ import json
 import os
 import sys
 import time
-import pytest
 from pathlib import Path
 
-from caddforge.host.conformance import Client, check_descriptor, check_review
+import pytest
 from test_host_jobs import PRODUCER
+
+from caddforge.host.conformance import Client, check_descriptor, check_review
 
 
 def test_retained_source(tmp_path: Path) -> None:
@@ -88,7 +89,13 @@ class Consumer(Producer):
     job = run("first")
     rows = client.call("results", job=job)["rows"]
     asset = next(row["asset"] for row in rows if row["kind"] == "artifact")
-    assert asset["producer"] == {**rule, "job": job, "sha256": digest}
+    assert asset["producer"]["attempt"]
+    assert asset["producer"] == {
+        **rule,
+        "job": job,
+        "sha256": digest,
+        "attempt": asset["producer"]["attempt"],
+    }
     handle = asset["handle"]
 
     reviewed = check_review(client, consumer, {"document": [handle]}, {})
@@ -99,6 +106,8 @@ class Consumer(Producer):
         {"result_path_key": "another"},
         {"sha256": "bad"},
         {"job": ""},
+        {"job": "other-job"},
+        {"attempt": "wrong"},
     ):
         manifest.write_text(json.dumps({**asset, "producer": {**asset["producer"], **wrong}}))
         reject(handle)
@@ -160,3 +169,31 @@ def test_only_committed_success_can_issue_provenance(
         monkeypatch.setattr("caddforge.host.jobs.load_result_for_job", lambda job: result)
         asset = _results(root, job, {})["rows"][0]["asset"]
         assert "producer" not in asset
+
+
+def test_restricted_alias(tmp_path: Path) -> None:
+    from caddforge.host import RetainedSource
+
+    for tool in ("one", "one/two/three", "one/ two"):
+        with pytest.raises(ValueError):
+            RetainedSource(tool=tool, result_path_key="key")
+    (tmp_path / "alias.py").write_text(
+        PRODUCER
+        + """
+from caddforge.host import RetainedSource
+Producer.input_ports+=(InputPort("alias","file","source",required=False,semantics=InputSemantics("text",("txt",))),)
+Producer.host_spec=Producer.host_spec.model_copy(update={"retained_inputs":{"document":(
+        RetainedSource(tool="sample/echo",result_path_key="text"),)}})
+"""
+    )
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(tmp_path / "state"),
+            "CADD_FORGE_DEV_PLUGINS": "alias:Producer",
+        },
+    )
+    tool = next(t for t in client.call("catalog")["tools"] if t["id"] == "sample/echo")
+    assert "invalid_retained_inputs" in tool["blockers"]["setup"]

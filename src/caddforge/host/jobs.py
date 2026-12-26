@@ -18,7 +18,7 @@ from caddforge.core.job_logs import iter_job_log_sources
 from caddforge.core.lifecycle import JobPreparationError
 from caddforge.core.status_refresh import get_refreshed_job
 
-from .assets import Assets, ProtocolError, page, token
+from .assets import Assets, ProtocolError, page, result_location, token
 from .catalog import fingerprint
 from .editors import reviewed
 
@@ -165,11 +165,8 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
         source = (directory / result.paths[name]).resolve()
         row = {"kind": kind, "name": name, "available": False}
         if directory in source.parents and source.is_file():
-            location = (
-                root
-                / "results"
-                / fingerprint([job.id, result.extra.get("execution_attempt"), name])
-            )
+            attempt = result.extra.get("execution_attempt")
+            location = result_location(root, job.id, attempt, name)
             with submission_lock(location):
                 record = location / "asset.json"
                 if not record.exists():
@@ -192,6 +189,7 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
                             raise ProtocolError("stale_result")
                         producer = {
                             "tool": descriptor["id"],
+                            "attempt": attempt,
                             "job": job.id,
                             "result_path_key": name,
                             "sha256": digest,
