@@ -689,8 +689,8 @@ services.metadata=type("Discovery",(),{"entry_points":staticmethod(lambda **kw:[
     assert "missing:workbench.v1" in blocked["blockers"]["setup"]
 
 
-@pytest.mark.parametrize("rewrite", [False, True])
-def test_scalar_selector(tmp_path: Path, rewrite: bool) -> None:
+@pytest.mark.parametrize("rewrite, omit", [(False, False), (True, False), (False, True)])
+def test_scalar_selector(tmp_path: Path, rewrite: bool, omit: bool) -> None:
     """A reviewed file cannot be silently replaced during nested validation."""
     module = (
         PRODUCER.replace(
@@ -712,6 +712,17 @@ class Config(BaseConfig):
             'runtime_selector="source.path",semantics=InputSemantics("text",("txt",),binding="selector")',
         )
     )
+    if omit:
+        module = (
+            module.replace("source: Source", "source: Source | None = None")
+            .replace(
+                'runtime_selector="source.path"', 'required=False, runtime_selector="source.path"'
+            )
+            .replace(
+                "self.config.source.path.read_bytes()",
+                '(b"absent" if self.config.source is None else self.config.source.path.read_bytes())',
+            )
+        )
     (tmp_path / "demo.py").write_text(module)
     client = Client(
         sys.executable,
@@ -733,7 +744,7 @@ class Config(BaseConfig):
     params = dict(tool=tool["id"], descriptor=tool["descriptor_fingerprint"])
     assert client.request("review", **params, inputs={"document": [handle, handle]})["error"]
     assert client.request("review", **params, settings={"source": {"path": "untrusted"}})["error"]
-    inputs = {"document": [handle]}
+    inputs = {} if omit else {"document": [handle]}
     if rewrite:
         assert client.request("review", **params, inputs=inputs)["error"] == "changed_input_binding"
         return
@@ -745,4 +756,4 @@ class Config(BaseConfig):
         if client.call("status", job=job)["status"] == "COMPLETED":
             break
         time.sleep(0.25)
-    check_results(client, job, review["snapshot"], {"text": data})
+    check_results(client, job, review["snapshot"], {"text": b"absent" if omit else data})
