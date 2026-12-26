@@ -269,36 +269,46 @@ class LocalBackend(Backend):
 
         job.backend = self.name
         begin_attempt(job)
-        payload = {
-            "job": job.to_metadata_dict(),
-            "run_callable": run_callable,
-            "registry_path": str(self.registry_path) if self.registry_path else None,
-            "registry_coordinator": bool(getattr(getattr(run_callable, "__self__", None), "registry_coordinator", False)),
-        }
-        with payload_path.open("wb") as handle:
-            pickle.dump(payload, handle)
+        proc = None
+        try:
+            payload = {
+                "job": job.to_metadata_dict(),
+                "run_callable": run_callable,
+                "registry_path": str(self.registry_path) if self.registry_path else None,
+                "registry_coordinator": bool(getattr(getattr(run_callable, "__self__", None), "registry_coordinator", False)),
+            }
+            with payload_path.open("wb") as handle:
+                pickle.dump(payload, handle)
 
-        job.status = JobStatus.PENDING
-        job.save_metadata(run_dir / "metadata.json")
-        record_job(job, registry_path=self.registry_path)
+            job.status = JobStatus.PENDING
+            job.save_metadata(run_dir / "metadata.json")
+            record_job(job, registry_path=self.registry_path)
 
-        with stdout_path.open("w", encoding="utf-8") as out, stderr_path.open(
-            "w", encoding="utf-8"
-        ) as err:
-            proc = subprocess.Popen(
-                [
-                    self.python_executable,
-                    "-m",
-                    "caddforge.core.backends.slurm_runner",
-                    "--payload",
-                    str(payload_path),
-                ],
-                cwd=run_dir,
-                stdout=out,
-                stderr=err,
-                text=True,
-                start_new_session=True,
-            )
+            with stdout_path.open("w", encoding="utf-8") as out, stderr_path.open(
+                "w", encoding="utf-8"
+            ) as err:
+                proc = subprocess.Popen(
+                    [
+                        self.python_executable,
+                        "-m",
+                        "caddforge.core.backends.slurm_runner",
+                        "--payload",
+                        str(payload_path),
+                    ],
+                    cwd=run_dir,
+                    stdout=out,
+                    stderr=err,
+                    text=True,
+                    start_new_session=True,
+                )
+        except Exception as exc:
+            if proc is not None:
+                # A stream close failed after Popen returned. Preserve the live attempt.
+                raise
+            from ..lifecycle import JobPreparationError, persist_preparation_failure
+
+            persist_preparation_failure(job, exc, registry_path=self.registry_path)
+            raise JobPreparationError(job, exc) from exc
         save_handle(
             job,
             local_pid=proc.pid,

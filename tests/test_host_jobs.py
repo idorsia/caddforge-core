@@ -1,0 +1,371 @@
+"""Run a previously unknown producer through installed Core with no GUI."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from host_v1.client import Client, discover
+from host_v1.distribution import install
+
+PRODUCER = """
+import time
+from uuid import uuid4
+from pathlib import Path
+from caddforge.config import BaseConfig
+from caddforge.core import Job,Result,JobStatus,InputPort,OutputPort
+from caddforge.host import HostSpec,Requirements,Capabilities,InputSemantics,OutputSemantics,Item
+
+class Config(BaseConfig):
+    source: Path
+    copies: int = 1
+
+class Workflow:
+    def __init__(self,config):
+        self.config=config
+
+    def prepare_job(self):
+        return Job(id=uuid4().hex,tool_name="echo")
+
+    def run(self,job,context=None):
+        time.sleep(0.5)
+        print("working")
+        path=Path(job.run_directory)/"output.txt"
+        path.write_bytes(self.config.source.read_bytes()*self.config.copies)
+        return Result(job.id,job.tool_name,JobStatus.COMPLETED,{"count":self.config.copies},{"text":path})
+
+class Producer:
+    name="echo"
+    section="sample"
+    config_cls=Config
+    workflow_cls=Workflow
+    input_ports=(InputPort("document","file","source",semantics=InputSemantics("text",("txt",))),)
+    output_ports=(OutputPort("reply","file","text",semantics=OutputSemantics("text","txt","artifact")),)
+    host_spec=HostSpec(editable=("copies",),requirements=Requirements(planning=(),local=()),
+        setup=Capabilities(),execution=Capabilities(),results=Capabilities())
+
+    def inspect_host_input(self,name,path,index,settings):
+        return Item(format="txt",records=(str(index),))
+"""
+
+
+def test_review_submit_and_reconcile(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path / "installed"),
+            "CADDFORGE_HOST_ROOT": str(root),
+            "CADD_FORGE_DEV_PLUGINS": "",
+        },
+    )
+    assert not discover(json.dumps(client.call("catalog")))
+    install(tmp_path, 1, PRODUCER)
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    data = b"hello"
+    upload = {
+        "data": base64.b64encode(data).decode(),
+        "suffix": ".txt",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    asset = client.call("upload", **upload)
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {tool["inputs"][0]["name"]: [asset["handle"]]},
+    }
+    assert (
+        client.request("validate", **draft, settings={"backend": "slurm"})["error"]
+        == "unmanaged_setting"
+    )
+    assert client.call("prepare", **draft)["valid"]
+    review = client.call("review", **draft)
+    request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "unique"}
+    assert client.request("submit", **dict(request, fingerprint="stale"))["error"] == "stale_review"
+    job = client.call("submit", **request)["job"]
+    assert client.call("submit", **request)["job"] == job
+    assert (
+        client.request("submit", **dict(request, fingerprint="changed"))["error"] == "key_conflict"
+    )
+    for _ in range(20):
+        status = client.call("status", job=job)["status"]
+        if status not in ("PENDING", "RUNNING"):
+            break
+        time.sleep(0.1)
+    assert status == "COMPLETED"
+    assert len(list(root.glob("runs/*/*/metadata.json"))) == 1
+    assert "working" in client.call("logs", job=job)["text"]
+    result = client.call("results", job=job, offset=1, limit=1)
+    assert result["total"] == 2 and result["snapshot"] == review["snapshot"]
+    handle = result["rows"][0]["asset"]["handle"]
+    assert base64.b64decode(client.call("download", handle=handle)["data"]) == data
+
+    # Only the environment changes. The consumer object and historical job stay live.
+    install(
+        tmp_path,
+        2,
+        PRODUCER.replace("copies: int = 1", "copies: int = 2\n    annotate: bool = False").replace(
+            'editable=("copies",)', 'editable=("copies","annotate")'
+        ),
+    )
+    (updated,) = discover(json.dumps(client.call("catalog")))
+    assert updated["defaults"]["copies"] == 2 and updated["defaults"]["annotate"] is False
+    assert client.request("submit", **dict(request, key="new"))["error"] == "stale_descriptor"
+    assert client.call("submit", **request)["job"] == job
+    assert client.call("results", job=job)["snapshot"] == review["snapshot"]
+    draft["descriptor"] = updated["descriptor_fingerprint"]
+    assert client.call("review", **draft)["snapshot"]["settings"]["copies"] == 2
+    (root / "assets" / asset["handle"] / "data.txt").write_bytes(b"changed")
+    assert client.request("review", **draft)["error"] == "stale_asset"
+
+
+def test_required_workbench(tmp_path: Path) -> None:
+    from importlib import metadata
+
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(tmp_path / "state"),
+            "CADD_FORGE_DEV_PLUGINS": "demo:Producer",
+            "CADD_FORGE_DEV_GUI_EXTENSIONS": "demo:Extension",
+        },
+    )
+    (tmp_path / "demo.py").write_text(
+        PRODUCER.replace("setup=Capabilities()", "setup=Capabilities(required=('workbench.v1',))")
+        + """
+from caddforge.gui import GuiToolSpec,GuiFieldGroup
+
+class Extension:
+    plugin_id="demo"
+    display_name="Demo"
+    api_version="v1"
+    ui_compat_version="1"
+    nav_items=[]
+    remote_modules=[]
+    tools=(GuiToolSpec("sample/echo","Echo","Example",groups=(GuiFieldGroup("Method",("copies",)),),
+                       review_adapter=lambda cfg:{"copies":cfg.copies}),)
+"""
+    )
+    catalog = client.call("catalog")
+    tool = next(t for t in catalog["tools"] if t["id"] == "sample/echo")
+    if not metadata.entry_points(group="caddforge.host_services", name="workbench.v1"):
+        assert "missing:workbench.v1" in tool["blockers"]["setup"]
+        assert "setup_blocked" in tool["blockers"]["execution"]
+        return
+    assert tool["workbench"]["groups"][0]["fields"] == ["copies"]
+    data = b"hello"
+    asset = client.call(
+        "upload",
+        data=base64.b64encode(data).decode(),
+        suffix=".txt",
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+    result = client.call(
+        "review",
+        tool=tool["id"],
+        descriptor=tool["descriptor_fingerprint"],
+        inputs={"document": [asset["handle"]]},
+        settings={"copies": 2},
+    )
+    assert result["snapshot"]["workbench"]["review"] == {"copies": 2}
+
+
+def test_cancel_and_lost_acknowledgement(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(root),
+            "CADD_FORGE_DEV_PLUGINS": "pause:Producer",
+        },
+    )
+    (tmp_path / "pause.py").write_text(PRODUCER.replace("time.sleep(0.5)", "time.sleep(20)"))
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    asset = client.call("upload", data="", sha256=hashlib.sha256(b"").hexdigest(), suffix=".txt")
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {"document": [asset["handle"]]},
+    }
+    review = client.call("review", **draft)
+    request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "retry"}
+    job = client.call("submit", **request)["job"]
+    try:
+        (intent,) = (root / "intents").glob("*/intent.json")
+        record = json.loads(intent.read_text())
+        record["phase"] = "prepared"
+        intent.write_text(json.dumps(record))
+        assert client.call("submit", **request) == {"job": job, "phase": "prepared"}
+        assert client.request("results", job=job)["error"] == "no_committed_result"
+        del record["job_id"]
+        intent.write_text(json.dumps(record))
+        assert client.request("submit", **request)["error"] == "submission_uncertain"
+        assert len(list(root.glob("runs/*/*/metadata.json"))) == 1
+    finally:
+        assert client.call("cancel", job=job)["status"] == "CANCELLED"
+    assert client.call("status", job=job)["status"] == "CANCELLED"
+    info = tmp_path / "changed-1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: changed\nVersion: 1\n")
+    assert client.request("submit", **dict(request, key="another"))["error"] == "stale_review"
+
+
+def test_launch_failure_and_code_replacement(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(root),
+            "CADD_FORGE_DEV_PLUGINS": "failure:Producer",
+        },
+    )
+    module = tmp_path / "failure.py"
+    module.write_text(
+        PRODUCER
+        + """
+import subprocess
+def failed(*args,**kwargs):
+    raise OSError("test failure before launch")
+subprocess.Popen=failed
+"""
+    )
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    asset = client.call("upload", data="", sha256=hashlib.sha256(b"").hexdigest(), suffix=".txt")
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {"document": [asset["handle"]]},
+    }
+    review = client.call("review", **draft)
+    request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "failure"}
+    answer = client.call("submit", **request)
+    assert answer["phase"] == "preparation_failed"
+    assert client.call("status", job=answer["job"])["status"] == "FAILED"
+    assert client.call("submit", **request) == answer
+    module.write_text(PRODUCER)
+    assert client.request("submit", **dict(request, key="new"))["error"] == "stale_review"
+
+
+def test_order_and_persistence_boundary(tmp_path: Path) -> None:
+    root = tmp_path / "state"
+    module = tmp_path / "ordered.py"
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(root),
+            "CADD_FORGE_DEV_PLUGINS": "ordered:Producer",
+        },
+    )
+    module.write_text(
+        PRODUCER
+        + """
+from caddforge.host import Cardinality
+from pydantic import model_validator
+class Ordered(Config):
+    source: list[Path]
+    @model_validator(mode="after")
+    def reverse(self):
+        self.source.reverse()
+        return self
+Producer.config_cls=Ordered
+Producer.input_ports=(InputPort("document","file","source",semantics=InputSemantics("text",("txt",),
+    binding="files",ordered=True,items=Cardinality(1,None))),)
+"""
+    )
+    after_source = module.read_text()
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    handles = [
+        client.call("upload", data="", sha256=hashlib.sha256(b"").hexdigest(), suffix=".txt")[
+            "handle"
+        ]
+        for _ in range(2)
+    ]
+    draft = {
+        "tool": tool["id"],
+        "descriptor": tool["descriptor_fingerprint"],
+        "inputs": {"document": handles},
+    }
+    assert client.request("review", **draft)["error"] == "changed_input_binding"
+    before_source = (
+        after_source.replace("import model_validator", "import field_validator")
+        .replace('@model_validator(mode="after")', '@field_validator("source",mode="before")')
+        .replace("def reverse(self):", "def reverse(cls,self):")
+        .replace("self.source.reverse()", "self.reverse()")
+    )
+    module.write_text(before_source)
+    assert client.request("review", **draft)["error"] == "changed_input_binding"
+    module.write_text(
+        PRODUCER
+        + """
+from caddforge.core.job import Job
+original=Job.save_metadata
+def interrupt(self,path):
+    if self.metadata.get("host_review"):
+        raise KeyboardInterrupt
+    return original(self,path)
+Job.save_metadata=interrupt
+"""
+    )
+    (tool,) = discover(json.dumps(client.call("catalog")))
+    review = client.call(
+        "review",
+        tool=tool["id"],
+        descriptor=tool["descriptor_fingerprint"],
+        inputs={"document": handles[:1]},
+    )
+    request = {
+        "key": "interrupted",
+        "review": review["review"],
+        "fingerprint": review["fingerprint"],
+    }
+    import subprocess
+
+    import pytest
+
+    with pytest.raises(subprocess.CalledProcessError):
+        client.call("submit", **request)
+    assert client.request("submit", **request)["error"] == "submission_uncertain"
+
+
+def test_contended_attempt_preserves_committed_result(tmp_path: Path) -> None:
+    import pytest
+
+    from caddforge.core import Job, JobStatus, LocalBackend, Result
+    from caddforge.core.execution import load_result_for_job
+    from caddforge.core.execution_state import (
+        ExecutionUncertainError,
+        begin_attempt,
+        submission_lock,
+    )
+    from caddforge.core.lifecycle import persist_result
+
+    registry = tmp_path / "registry.sqlite"
+    job = Job("original", "echo", run_directory=tmp_path / "run")
+    job.run_directory.mkdir()
+    begin_attempt(job)
+    persist_result(
+        job,
+        Result(job.id, job.tool_name, JobStatus.COMPLETED, {"count": 3}),
+        registry_path=registry,
+    )
+    with (
+        submission_lock(job.run_directory, lock_name=".maintenance.lock"),
+        pytest.raises(ExecutionUncertainError),
+    ):
+        LocalBackend(async_mode=True, registry_path=registry).submit(job, print)
+    result = load_result_for_job(job)
+    assert result.status == JobStatus.COMPLETED and result.metrics == {"count": 3}

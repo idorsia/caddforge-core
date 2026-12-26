@@ -350,6 +350,7 @@ def submit_workflow(
     prepared_job_callback: Callable[[Job], None] | None = None,
     input_ports: tuple[InputPort, ...] = (),
     defer_submission: bool = False,
+    prepared_job_committed: Callable[[Job], None] | None = None,
 ) -> Job:
     """Prepare a workflow job and submit it through the selected backend."""
     if registry_path is not None:
@@ -371,12 +372,15 @@ def submit_workflow(
         job_name=job_name,
         submission_cwd=submission_cwd,
     )
-    if prepared_job_callback is not None:
+    if prepared_job_callback is not None or prepared_job_committed is not None:
         try:
-            prepared_job_callback(job)
+            if prepared_job_callback is not None:
+                prepared_job_callback(job)
             persist_config(cfg, Path(job.run_directory))
             job.save_metadata(Path(job.run_directory) / "metadata.json")
             record_job(job, registry_path=cfg.registry_path)
+            if prepared_job_committed is not None:
+                prepared_job_committed(job)
         except Exception as error:
             from .lifecycle import JobPreparationError, persist_preparation_failure
 

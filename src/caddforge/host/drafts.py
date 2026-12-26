@@ -1,0 +1,156 @@
+"""Normalize reviewed local batch drafts inside a trusted producer environment."""
+
+from __future__ import annotations
+
+import inspect
+import platform
+import sys
+from copy import deepcopy
+from dataclasses import dataclass
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from caddforge.config import BaseConfig
+from caddforge.core.filesystem import file_sha256
+from caddforge.core.tool import ToolSpec
+from caddforge.plugins import scan_tools
+
+from .assets import Assets, ProtocolError
+from .bindings import Item, validate_bindings
+from .catalog import _describe, fingerprint, host_inputs
+from .readiness import readiness
+from .services import SetupService, service
+
+
+@dataclass
+class Draft:
+    """Private executable state and its durable, path-free review evidence."""
+
+    tool: ToolSpec
+    config: BaseConfig
+    snapshot: dict[str, Any]
+    provider: SetupService | None
+
+
+def _paths(value: Any) -> set[Path]:
+    if isinstance(value, Path):
+        return {value}
+    if isinstance(value, BaseModel):
+        return _paths(dict(value))
+    if isinstance(value, dict):
+        return _paths(list(value.values()))
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return {path for item in value for path in _paths(item)}
+    return set()
+
+
+def environment(tool: ToolSpec, distribution: str | None) -> str:
+    """Bind reviews to interpreter and installed distributions, including upgrades."""
+    packages = sorted((d.name or "", d.version or "") for d in metadata.distributions())
+    files = {
+        Path(inspect.getfile(cls)).resolve()
+        for cls in (type(tool.plugin), tool.workflow_cls, tool.config_cls)
+    }
+    sources = {str(path): file_sha256(path) for path in files}
+    record = metadata.distribution(distribution).read_text("RECORD") if distribution else None
+    return fingerprint([sys.executable, sys.version, platform.machine(), packages, sources, record])
+
+
+def prepare(
+    root: Path, params: dict[str, Any], features: frozenset[str], *, execute: bool
+) -> Draft:
+    """Bind opaque handles using producer inspection and enforce local compute policy."""
+    key = params.get("tool")
+    registrations, _ = scan_tools()
+    if not isinstance(key, str) or key not in registrations:
+        raise ProtocolError("unknown_or_quarantined_tool")
+    registration = registrations[key]
+    tool = registration.tool
+    provider = service(root, tool)
+    descriptor = _describe(registration, features, provider)
+    if descriptor["descriptor_fingerprint"] != params.get("descriptor"):
+        raise ProtocolError("stale_descriptor")
+    if descriptor["blockers"]["execution" if execute else "setup"]:
+        raise ProtocolError("unsupported_operation")
+    spec = tool.plugin.host_spec
+    if spec.operation != "batch" or spec.visibility != "public":
+        raise ProtocolError("unsupported_operation")
+    reports = {}
+    for target in ("planning", "local") if execute else ("planning",):
+        report = readiness(spec.requirements, target)
+        if report.status != "ready":
+            raise ProtocolError(f"{target}_not_ready")
+        reports[target] = report.model_dump(mode="json")
+    values = params.get("settings", {})
+    bindings = params.get("inputs", {})
+    if not isinstance(values, dict) or values.keys() - set(spec.editable):
+        raise ProtocolError("unmanaged_setting")
+    ports = {port.name: port for port in host_inputs(tool.plugin)}
+    if not isinstance(bindings, dict) or bindings.keys() - ports.keys():
+        raise ProtocolError("unknown_input")
+    data = dict(values)
+    assets = Assets(root)
+    allowed = set()
+    items: dict[str, list[Item]] = {}
+    evidence = {}
+    for name, handles in bindings.items():
+        port = ports[name]
+        binding = port.semantics.binding
+        if binding not in ("file", "files", "value", "values") or port.config_field in data:
+            raise ProtocolError("provider_binding_required")
+        if not isinstance(handles, list) or not handles:
+            raise ProtocolError("invalid_binding")
+        bound = []
+        items[name] = []
+        evidence[name] = []
+        inspect = getattr(tool.plugin, "inspect_host_input", None)
+        if not callable(inspect):
+            raise ProtocolError("input_inspection_required")
+        for index, handle in enumerate(handles):
+            if binding in ("file", "files"):
+                value, manifest = assets.resolve(handle)
+                allowed.add(value)
+                source = {"asset": manifest}
+            else:
+                if not isinstance(handle, str):
+                    raise ProtocolError("invalid_inline_value")
+                value = handle
+                source = {"value": value}
+            item = Item.model_validate(inspect(name, value, index, dict(values)))
+            evidence[name].append({**source, "item": item.model_dump(mode="json")})
+            bound.append(value)
+            items[name].append(item)
+        data[port.config_field] = bound if binding in ("files", "values") else bound[0]
+    try:
+        validate_bindings(tuple(ports.values()), items)
+    except ValueError as exc:
+        raise ProtocolError("invalid_binding") from exc
+    policy = BaseConfig(job_name="host", registry_path=root / "registry.sqlite")
+    payload = {**deepcopy(data), **policy.model_dump()}
+    details = {}
+    if provider:
+        config, details = provider.validate(payload)
+    else:
+        config = tool.config_cls.model_validate(payload)
+    for port in ports.values():
+        field = port.config_field
+        if field in data and getattr(config, field) != data[field]:
+            raise ProtocolError("changed_input_binding")
+    scientific = {name: value for name, value in config if name not in BaseConfig.model_fields}
+    if any(getattr(config, k) != v for k, v in policy) or _paths(scientific) - allowed:
+        raise ProtocolError("compute_policy_violation")
+    normalized = config.model_dump(mode="json", include=set(spec.editable))
+    snapshot = {
+        "descriptor": descriptor,
+        "environment": environment(tool, registration.provider.distribution),
+        "inputs": evidence,
+        "settings": normalized,
+        "compute": "local",
+        "workbench": details,
+        "readiness": reports,
+        "config_fingerprint": fingerprint(config.model_dump(mode="json")),
+    }
+    return Draft(tool, config, snapshot, provider)

@@ -1452,7 +1452,7 @@ Invalid requests without a usable ID receive null.
 A major mismatch or missing required capability blocks negotiation. The lower
 minor wins. Ignore unknown optional fields. Call `catalog` for descriptors or
 `readiness` with `{"tool":"section/name","target":"local"}` independently.
-Use `shutdown` to exit. This preview only advertises read-only operations.
+Use `shutdown` to exit. Without a private workspace the process advertises only read-only operations.
 
 Producers declare `HostSpec(requirements=Requirements(...))`. Each target
 (`planning`, `local`, `allocated`) takes a tuple of `Requirement` objects.
@@ -1468,3 +1468,48 @@ managed profiles and administrative actions are advice only. No installation
 is performed. Each request probes afresh. A login process cannot attest worker
 readiness. Run the Python readiness function on the allocation with
 `on_allocated_worker=True` and observed capabilities for that worker.
+
+### Reviewed local jobs (unreleased)
+
+Launch a separate trusted environment per client workspace. Set
+`CADDFORGE_HOST_ROOT` to an absolute, owner-only directory (mode 0700).
+Keep the directory for job lookup, retained assets, reviews and recovery.
+It must be private to that client. A client never selects a registry, filesystem
+path or shell command in a request. This local interface trusts installed
+Python packages and the launching account. Drain diagnostic logs separately.
+Restart the child process after changing installed packages. The client can
+stay running. The Python entry point for individual calls is
+`caddforge.host.bridge.dispatch(method, params)`.
+
+1. Negotiate with `hello`. Inspect `catalog`, choose a public batch descriptor,
+   and check blockers and both planning and local readiness. Only local compute
+   is enabled. HostSpec must declare both targets explicitly.
+2. Send `upload` with base64 `data`. For further chunks repeat the returned
+   `upload` and `offset`. Include `sha256` of the whole file and a suffix such as
+   `.csv` in the final request. Keep the resulting handle. Never send a path.
+3. For `validate`, `prepare` and `review` send the tool ID as `tool`, its current
+   descriptor fingerprint as `descriptor`, editable `settings` and `inputs`
+   mapping port names to ordered handle arrays. The built-in binder supports
+   file, files, value and values bindings. Inline values are ordered arrays of strings. A producer can expose a separate host_input_ports tuple for inline alternatives and private pipeline manifests. Producers implement `inspect_host_input(name, path,
+   index, settings)` returning an inspected `Item`. Keep method settings free of paths,
+   executable commands and secrets. Report unsupported inputs explicitly.
+4. Show the returned snapshot for review. Send `submit` with precisely the
+   returned `review` and `fingerprint` plus a fresh durable `key`. Persist these
+   before sending. Reconcile a lost reply by repeating the identical request.
+   A prepared job ID can be queried even if dispatch acknowledgement was lost.
+   An uncertain intent without an ID requires operator reconciliation. Never
+   create a new key to work around uncertainty. A stale draft needs fresh review.
+5. Use the returned `job` in `status`, `cancel`, `logs` and `results`. Log source
+   indices start at zero. Logs use byte offsets and limits up to 65536. Results
+   use zero-based row offsets and limits up to 100. Only committed metrics and
+   declared artifacts are returned. Keep original review snapshots for older
+   results. Use `download` with a handle and byte offset in chunks up to 1 MiB.
+   Verify the assembled SHA-256 against the original asset manifest.
+   EOF and shutdown leave submitted jobs running.
+
+An optional provider registers `workbench.v1` in `caddforge.host_services`.
+It receives the private root and tool and implements `SetupService` in
+`caddforge.host.services`. The tool declares the capability in its setup,
+execution or result requirements. Missing mandatory features block affected
+operations. See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
+standard-library consumer, offline fixture wheels and a complete round trip.

@@ -4,24 +4,57 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import struct
+from pathlib import Path
 from typing import Any, BinaryIO
 
+from pydantic import ValidationError
+
+from caddforge.core.execution_state import ExecutionUncertainError
 from caddforge.plugins import scan_tools
 
+from .assets import Assets, ProtocolError
 from .catalog import PROTOCOL, HostSpec, catalog
+from .drafts import prepare
+from .jobs import job_action, review, submit
 from .readiness import readiness
 
 MAX_FRAME = 4 * 1024 * 1024
-FEATURES = frozenset({"catalog", "readiness"})
+READ_ONLY = frozenset({"catalog", "readiness"})
+WORKSPACE = frozenset(
+    {
+        "upload",
+        "download",
+        "validate",
+        "prepare",
+        "review",
+        "submit",
+        "status",
+        "cancel",
+        "logs",
+        "results",
+    }
+)
 
 
-class ProtocolError(Exception):
-    """A client-actionable error that is safe to return across the boundary."""
+def _root() -> Path | None:
+    value = os.environ.get("CADDFORGE_HOST_ROOT")
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_absolute():
+        raise ProtocolError("invalid_workspace")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise ProtocolError("private_workspace_required")
+    return root.resolve()
 
 
 def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
     """Process only enumerated operations. Never resolve caller-selected code."""
+    root = _root()
+    features = READ_ONLY | WORKSPACE if root else READ_ONLY
     if method == "hello":
         version = params.get("protocol")
         if not (
@@ -34,15 +67,15 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
         required = params.get("required", [])
         if not isinstance(required, list) or not all(isinstance(item, str) for item in required):
             raise ProtocolError("invalid_capabilities")
-        if set(required) - FEATURES:
+        if set(required) - features:
             raise ProtocolError("unsupported_required_capabilities")
         return {
             "protocol": [PROTOCOL[0], min(version[1], PROTOCOL[1])],
-            "capabilities": sorted(FEATURES),
+            "capabilities": sorted(features),
             "max_frame": MAX_FRAME,
         }
     if method == "catalog":
-        return catalog(available=FEATURES)
+        return catalog(available=features, root=root)
     if method == "readiness":
         key = params.get("tool")
         target = params.get("target")
@@ -58,6 +91,23 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
         return readiness(requirements, target).model_dump(mode="json")
     if method == "shutdown":
         return {}
+    if root and method in WORKSPACE:
+        if method == "upload":
+            return Assets(root).upload(params)
+        if method == "download":
+            return Assets(root).download(params)
+        if method in ("validate", "prepare"):
+            draft = prepare(root, params, features, execute=False)
+            return {
+                "valid": True,
+                "settings": draft.snapshot["settings"],
+                "inputs": draft.snapshot["inputs"],
+            }
+        if method == "review":
+            return review(root, params, features)
+        if method == "submit":
+            return submit(root, params, features)
+        return job_action(root, method, params)
     raise ProtocolError("unknown_method")
 
 
@@ -119,11 +169,18 @@ def serve(reader: BinaryIO, writer: BinaryIO) -> None:
                 raise ProtocolError("response_too_large")
             negotiated = True
             shutdown = method == "shutdown"
+        except ValidationError as exc:
+            fields = [{"loc": list(e["loc"]), "type": e["type"]} for e in exc.errors()[:50]]
+            response = _encode({"id": request_id, "error": "validation_failed", "fields": fields})
+        except ExecutionUncertainError:
+            response = _encode({"id": request_id, "error": "submission_uncertain"})
         except ProtocolError as exc:
             response = _encode({"id": request_id, "error": str(exc)})
         except (Exception, SystemExit):
             logging.getLogger(__name__).exception("Host operation failed")
             response = _encode({"id": request_id, "error": "operation_failed"})
+        if len(response) > MAX_FRAME:
+            response = _encode({"id": request_id, "error": "response_too_large"})
         writer.write(struct.pack(">I", len(response)) + response)
         writer.flush()
         if shutdown:

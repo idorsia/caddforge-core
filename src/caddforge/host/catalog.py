@@ -5,17 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_jsonable_python
 
 from caddforge.config import BaseConfig
+from caddforge.core.artifacts import InputPort
 from caddforge.core.port_semantics import Name
 from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import Registration, scan_tools
 
 from .readiness import Requirements
+from .services import SetupService, service
 
 PROTOCOL = (1, 0)
 
@@ -48,11 +51,18 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def _describe(registration: Registration, available: frozenset[str]) -> dict[str, Any]:
+def host_inputs(plugin: Any) -> tuple[InputPort, ...]:
+    """Allow explicit inline alternatives without changing pipeline file staging."""
+    return tuple(getattr(plugin, "host_input_ports", getattr(plugin, "input_ports", ())))
+
+
+def _describe(
+    registration: Registration, available: frozenset[str], provider: SetupService | None = None
+) -> dict[str, Any]:
     tool = registration.tool
     plugin = tool.plugin
     model = tool.config_cls
-    inputs = tuple(getattr(plugin, "input_ports", ()))
+    inputs = host_inputs(plugin)
     outputs = tuple(getattr(plugin, "output_ports", ()))
     spec = getattr(plugin, "host_spec", None)
     issues = []
@@ -124,6 +134,9 @@ def _describe(registration: Registration, available: frozenset[str]) -> dict[str
         "inputs": [asdict(port) for port in inputs],
         "outputs": [asdict(port) for port in outputs],
     }
+    if provider:
+        available = available | {"workbench.v1"}
+        contract["workbench"] = to_jsonable_python(provider.describe())
     descriptor = {
         **contract,
         "id": f"{tool.section}/{tool.name}",
@@ -148,20 +161,26 @@ def _describe(registration: Registration, available: frozenset[str]) -> dict[str
             blockers.extend(
                 f"missing:{name}" for name in sorted(set(capability.required) - available)
             )
+        if operation == "results" and capability and capability.required:
+            blockers.append("result_provider_required")
         if operation == "execution" and operations["setup"]:
             blockers.append("setup_blocked")
         operations[operation] = blockers
     return {**descriptor, "blockers": operations}
 
 
-def catalog(*, available: frozenset[str] = frozenset()) -> dict[str, Any]:
+def catalog(*, available: frozenset[str] = frozenset(), root: Path | None = None) -> dict[str, Any]:
     """Discover healthy descriptors. A failed description remains visible by ID."""
     registrations, failures = scan_tools()
     diagnostics = [asdict(item) for item in failures]
     tools = []
     for key, registration in sorted(registrations.items()):
         try:
-            tools.append(_describe(registration, available))
+            tools.append(
+                _describe(
+                    registration, available, service(root, registration.tool) if root else None
+                )
+            )
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - isolate third-party providers
             provider = asdict(registration.provider)
             tools.append(
