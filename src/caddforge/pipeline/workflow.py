@@ -214,12 +214,19 @@ class DurablePipelineExecutor(PipelineExecutor):
         if raw_config.get("distribution", {}).get("enabled"):
             raise ValueError("Specify scatter or tool distribution, not both")
         record = self.ledger.get(stage.id)
+        shards.verify_declarations(self.pipeline_job, stage.id, record or {})
         signature = shards.digest([stage.model_dump(mode="json"), raw_config])
         if record is not None:
             if record.get("plan_hash") != signature:
                 raise ValueError("Scatter plan changed or lacks verification evidence")
             shards.verify(record["split_sha256"])
-            for entry in record["shards"].values():
+            for index, entry in record["shards"].items():
+                child = shards.owned_child(
+                    self.pipeline_job, stage.id, int(index), entry, self.registry
+                )
+                decision = shards.action(child, self.config)
+                if decision == "reuse verified shard":
+                    shards.result_evidence(child, self._load_completed_result(child))
                 shards.verify(entry["inputs"])
                 shards.verify(entry.get("outputs", {}))
             path = record["plan"]
@@ -290,6 +297,9 @@ class DurablePipelineExecutor(PipelineExecutor):
                 annotate = kwargs["prepared_job_callback"]
 
                 def prepared(child: Job) -> None:
+                    child.metadata["verify_output_collections"] = shards.collections(
+                        stage, get_tool(*stage.tool.split("/", 1)).plugin
+                    )
                     entry.update(job_id=child.id, phase="prepared")
                     annotate(child)
 
@@ -303,9 +313,43 @@ class DurablePipelineExecutor(PipelineExecutor):
             self._save_manifest()
             return job
 
+    def _prepare_gz_boundaries(
+        self,
+        config: dict,
+        config_cls: type[BaseConfig],
+        stage: PipelineStageSpec,
+        plugin: Any,
+        **kwargs: Any,
+    ) -> tuple[dict, Any]:
+        """Keep worker destinations stable and private across monitor timeouts."""
+        from dataclasses import replace
+
+        prepared, state = super()._prepare_gz_boundaries(
+            config, config_cls, stage, plugin, **kwargs
+        )
+        if state.outputs:
+            directory = self.root / "stages" / stage.id / "pending-compression"
+            directory.mkdir(parents=True, exist_ok=True)
+            for index, boundary in enumerate(state.outputs):
+                path = directory / f"{index}{boundary.staging_path.suffix}"
+                prepared[boundary.config_field] = path
+                state.outputs[index] = replace(boundary, staging_path=path)
+            # Cleanup must not remove worker-owned files on cancellation or timeout.
+            state.staged_output_paths.clear()
+        return prepared, state
+
     def _finalize_gz_result(self, job: Job, result: Result, state: Any) -> None:
         """Journal stable paths after any compressed output has been published."""
+        if "shard_index" in job.metadata:
+            shards.result_evidence(job, result)
         super()._finalize_gz_result(job, result, state)
+        if "shard_index" in job.metadata and state.outputs:
+            from caddforge.core.artifacts import output_checksums
+
+            result.extra["committed_outputs"] = output_checksums(
+                result.paths, job.metadata["verify_output_collections"]
+            )
+            self._persist_completed_result(job, result)
         if "shard_index" in job.metadata:
             record = self.ledger[job.metadata["stage_id"]]["shards"][
                 str(job.metadata["shard_index"])
@@ -712,6 +756,10 @@ class PipelineWorkflow:
                     executor._save_manifest()
                 elif stage.scatter and stage.scatter.submission is None:
                     PipelineExecutor._run_tool(executor, stage)
+                    executor.stage_jobs[stage.id] = [
+                        get_job(child.id, registry_path=executor.registry) or child
+                        for child in executor.stage_jobs[stage.id]
+                    ]
                     executor._save_manifest()
                 else:
                     executor._run_tool(stage)
@@ -744,6 +792,12 @@ def inspect_pipeline(job: Job, config: PipelineRunConfig) -> list[ResumeTask]:
     ledger = _record(Path(job.run_directory) / "pipeline-stages.json")
     for stage in config.pipeline.stages:
         record = ledger.get(stage.id)
+        if stage.scatter and stage.scatter.submission is None:
+            try:
+                shards.verify_declarations(job, stage.id, record or {})
+            except ExecutionUncertainError as exc:
+                tasks.append(ResumeTask(job.id, stage.id, "blocked", blockers=(str(exc),)))
+                continue
         if record and "shards" in record:
             tasks.extend(shards.inspect_shards(job, stage.id, record, config))
             continue

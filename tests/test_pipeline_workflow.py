@@ -354,10 +354,13 @@ def table_fixture(tmp_path, monkeypatch, *, fail=False, pause=False):
     module = tmp_path / "modules/synthetic_tables.py"
     module.write_text(
         TOY.replace("copy.txt", "copy.csv")
+        .replace("    source: Path", "    source: Path\n    output: Path | None = None")
+        .replace("out=Path(job.run_directory)", "out=self.config.output or Path(job.run_directory)")
+        .replace("ArtifactKind.FILE,'copy')", "ArtifactKind.FILE,'copy',config_field='output')")
         .replace("import time", 'import time; (Path(job.run_directory)/"entered").touch()')
         .replace(
             "if self.config.fail_marker and",
-            "if job.metadata['shard_index'] == 1 and self.config.fail_marker and",
+            "if self.config.fail_marker and job.metadata['shard_index'] == int(self.config.fail_marker.name[-1]) and",
         )
     )
     monkeypatch.setenv("CADD_FORGE_DEV_PLUGINS", "synthetic_tables:Tool")
@@ -365,7 +368,7 @@ def table_fixture(tmp_path, monkeypatch, *, fail=False, pause=False):
     source.write_text("id,rank\nc,3\na,1\nb,2\n")
     settings = {}
     if fail:
-        settings["fail_marker"] = str(tmp_path / "failed-once")
+        settings["fail_marker"] = str(tmp_path / "failed-1")
     if pause:
         settings["wait_marker"] = str(tmp_path / "release")
     cfg.pipeline = PipelineSpec.model_validate(
@@ -402,6 +405,7 @@ def test_detached_table_matches_blocking(tmp_path, monkeypatch):
     result = load_result_for_job(job)
     assert result.status == JobStatus.COMPLETED, result.to_dict()
     manifest = json.loads(result.paths["artifact_manifest"].read_text())
+    assert [job["status"] for job in manifest["stages"]["split"]] == ["COMPLETED"] * 2
     reduced = manifest["artifacts"]["split.copy"]
     assert Path(reduced["path"]).read_bytes() == blocking.artifacts["split.copy"].path.read_bytes()
     assert Path(reduced["path"]).read_text().splitlines() == ["id,rank", "a,1", "b,2"]
@@ -470,7 +474,7 @@ def test_partial_scatter_retry(tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("mutation", ["output", "split", "unknown", "foreign"])
+@pytest.mark.parametrize("mutation", ["output", "split", "unknown", "foreign", "missing"])
 def test_scatter_recovery_rejects_changed_evidence(tmp_path, monkeypatch, mutation):
     cfg, workflow = table_fixture(tmp_path, monkeypatch, fail=True)
     parent = workflow.submit(local_async=False)
@@ -479,7 +483,10 @@ def test_scatter_recovery_rejects_changed_evidence(tmp_path, monkeypatch, mutati
     record = json.loads(journal.read_text())
     stage = record["split"]
     first = stage["shards"]["0"]
-    if mutation == "unknown":
+    if mutation == "missing":
+        del stage["shards"]["0"]
+        journal.write_text(json.dumps(record))
+    elif mutation == "unknown":
         stage["shards"]["1"] = {"phase": "submitting"}
         journal.write_text(json.dumps(record))
     elif mutation == "foreign":
@@ -493,7 +500,7 @@ def test_scatter_recovery_rejects_changed_evidence(tmp_path, monkeypatch, mutati
         )
         path.write_text("changed")
     args = dict(registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
-    if mutation in {"unknown", "foreign"}:
+    if mutation in {"unknown", "foreign", "missing"}:
         plan = plan_job_resume(parent, **args)
         assert not plan.eligible and any("scatter" in s.lower() for s in plan.blockers)
         return
@@ -542,3 +549,62 @@ def test_resume_monitors_both_live_shards(tmp_path, monkeypatch):
         assert len(end.metadata["child_job_ids"]) == 3
     finally:
         (tmp_path / "release").touch()
+
+
+def test_failed_first_shard_cannot_hide_modified_sibling(tmp_path, monkeypatch):
+    from caddforge.core.status_refresh import refresh_job_status
+
+    cfg, workflow = table_fixture(tmp_path, monkeypatch, fail=True)
+    cfg.pipeline.stages[1].config["fail_marker"] = str(tmp_path / "failed-0")
+    parent = workflow.submit(local_async=False)
+    root = parent.run_directory
+    stage = json.loads((root / "pipeline-stages.json").read_text())["split"]
+    assert "outputs" not in stage["shards"]["1"]
+    args = dict(registry_path=cfg.registry_path, runs_root=tmp_path / "runs")
+    for _ in range(100):
+        child = get_job(stage["shards"]["1"]["job_id"], registry_path=cfg.registry_path)
+        if refresh_job_status(child, registry_path=cfg.registry_path).status == JobStatus.COMPLETED:
+            break
+        time.sleep(0.05)
+    result = load_result_for_job(child)
+    assert result.extra["committed_outputs"]
+    result.paths["copy"].write_text("id,rank\nchanged,8\n")
+    review = wait_stopped(lambda: plan_job_resume(parent, **args))
+    assert review.eligible, review.blockers
+    resumed = resume_recorded_job(
+        parent,
+        **args,
+        expected_fingerprint=review.fingerprint,
+        idempotency_key="reverse-failure-evidence",
+        local_async=False,
+    )
+    assert load_result_for_job(resumed).status == JobStatus.FAILED
+    assert not (root / "stages/split/reduced").exists()
+    assert not (root / "stages/split/shard_00000/results/attempts").exists()
+
+
+def test_single_scatter_gzip_output(tmp_path, monkeypatch):
+    import gzip
+
+    cfg, workflow = table_fixture(tmp_path, monkeypatch)
+    stage = cfg.pipeline.stages[1]
+    stage.scatter.chunk_size = 10
+    path = tmp_path / "selected.csv.gz"
+    stage.config["output"] = str(path)
+    parent = workflow.submit(local_async=False)
+    result = load_result_for_job(parent)
+    assert result.status == JobStatus.COMPLETED, result.to_dict()
+    with gzip.open(path, "rt") as data:
+        assert data.read().splitlines() == ["id,rank", "a,1", "b,2"]
+
+
+def test_unconfirmed_cancelled_shard_is_not_retryable(tmp_path):
+    from caddforge.config import BaseConfig
+    from caddforge.core import Job
+    from caddforge.core.execution_state import ExecutionUncertainError, set_phase
+    from caddforge.pipeline.shard_journal import action
+
+    child = Job("missing", "copy", status=JobStatus.CANCELLED, run_directory=tmp_path)
+    set_phase(child, "cancelled")
+    with pytest.raises(ExecutionUncertainError):
+        action(child, BaseConfig())

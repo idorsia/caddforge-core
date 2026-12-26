@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from caddforge.core import Job, JobStatus, Result
+from caddforge.core.artifacts import output_checksums
 from caddforge.core.execution import (
     build_backend,
     load_result_for_job,
@@ -77,7 +78,11 @@ def action(child: Job, config: Any) -> str:
     if (
         child.status not in (JobStatus.FAILED, JobStatus.CANCELLED)
         or state.get("phase") not in ("terminal", "cancelled", "rejected")
-        or reconcile_terminal_execution(child, backend) is False
+        or not (
+            state.get("confirmed_absent")
+            or state.get("stop_verification")
+            or reconcile_terminal_execution(child, backend) is True
+        )
     ):
         raise ExecutionUncertainError("Unconfirmed scatter termination")
     return "retry stopped shard"
@@ -87,7 +92,9 @@ def result_evidence(child: Job, result: Result) -> dict[str, str]:
     """Retain canonical result and output checksums independently of producer metadata."""
     if result.job_id != child.id or result.status != JobStatus.COMPLETED:
         raise ValueError("Unverified scatter result")
-    paths = hashes(result.paths)
+    paths = output_checksums(result.paths, child.metadata.get("verify_output_collections", {}))
+    if result.extra.get("committed_outputs") != paths:
+        raise ValueError("Committed scatter output changed or lacks worker evidence")
     for key, expected in result.extra.get("artifact_sha256", {}).items():
         if paths.get(str(result.paths[key])) != expected:
             raise ValueError("Committed scatter output changed")
@@ -106,3 +113,35 @@ def inspect_shards(parent: Job, stage: str, record: dict, config: Any) -> list[R
         else:
             tasks.append(ResumeTask(child.id, stage, decision, evidence=digest(entry)))
     return tasks
+
+
+def verify_declarations(parent: Job, stage: str, record: dict) -> None:
+    """Never repopulate a previously submitted slot from an incomplete journal."""
+    root = Path(parent.run_directory) / "stages" / stage
+    entries = record.get("shards", {})
+    known = {entry.get("job_id") for entry in entries.values()}
+    for key, directory in parent.metadata.get("child_run_directories", {}).items():
+        if Path(directory).parent == root and key not in known:
+            raise ExecutionUncertainError("Scatter declaration missing from journal")
+    if root.exists():
+        for path in root.glob("shard_*"):
+            index = path.name.removeprefix("shard_")
+            if index.isdigit() and str(int(index)) not in entries and any(path.iterdir()):
+                raise ExecutionUncertainError("Scatter attempt exists without acknowledgement")
+
+
+def collections(stage: Any, plugin: Any) -> dict[str, str]:
+    """Use explicit output mappings when present, otherwise the plugin ports."""
+    if stage.outputs:
+        return {
+            str(spec.get("path") or spec.get("result_path_key") or alias): spec[
+                "path_collection_column"
+            ]
+            for alias, spec in stage.outputs.items()
+            if isinstance(spec, dict) and spec.get("path_collection_column")
+        }
+    return {
+        p.result_path_key: p.path_collection_column
+        for p in getattr(plugin, "output_ports", ())
+        if p.path_collection_column
+    }
