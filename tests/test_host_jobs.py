@@ -224,9 +224,15 @@ class Extension:
     catalog = client.call("catalog")
     tool = next(t for t in catalog["tools"] if t["id"] == "sample/echo")
     if not metadata.entry_points(group="caddforge.host_services", name="workbench.v1"):
+        assert tool["workbench_provider"]["status"] == "absent"
         assert "missing:workbench.v1" in tool["blockers"]["setup"]
         assert "setup_blocked" in tool["blockers"]["execution"]
         return
+    assert tool["workbench_provider"] == {
+        "status": "ready",
+        "distribution": "caddforge-gui",
+        "version": metadata.version("caddforge-gui"),
+    }
     assert tool["workbench"]["groups"][0]["fields"] == ["copies"]
     original = tmp_path / "original.txt"
     original.write_bytes(b"hello")
@@ -541,3 +547,118 @@ def test_explicit_optional_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     assert check_results(client, "job", snapshot, {"folder": None})["unavailable"] == ["folder"]
     with pytest.raises(ValueError, match="unavailable"):
         check_results(client, "job", snapshot, {})
+
+
+@pytest.mark.parametrize(
+    "failure", ["load_failed", "description_failed", "ambiguous", "invalid_provider"]
+)
+def test_optional_workbench_failure(tmp_path: Path, failure: str) -> None:
+    """A producer can still review basic inputs after optional service failure."""
+    from importlib import metadata
+
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADDFORGE_HOST_ROOT": str(tmp_path / "state"),
+            "CADD_FORGE_DEV_PLUGINS": "demo:Producer",
+        },
+    )
+    (tmp_path / "demo.py").write_text(
+        PRODUCER.replace("setup=Capabilities()", "setup=Capabilities(optional=('workbench.v1',))")
+        + """
+def invalid(*args): return object()
+class Broken:
+    def __init__(self,*args): pass
+    def describe(self): raise SystemExit("/private/secret")
+    def validate(self,*args): raise AssertionError
+    def prepared(self,*args): raise AssertionError
+"""
+    )
+    entry = {"load_failed": "demo:Missing", "invalid_provider": "demo:invalid"}.get(
+        failure, "demo:Broken"
+    )
+    info = tmp_path / "service-7.2.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: service\nVersion: 7.2\n")
+    (info / "entry_points.txt").write_text(
+        "[caddforge.host_services]\n"
+        + (f"workbench.v1 = {entry}\n" * (2 if failure == "ambiguous" else 1))
+    )
+    tool = check_descriptor(client, "sample/echo")
+    assert "workbench" not in tool
+    assert not tool["blockers"]["execution"]
+    if (
+        metadata.entry_points(group="caddforge.host_services", name="workbench.v1")
+        or failure == "ambiguous"
+    ):
+        assert tool["workbench_provider"]["status"] == "ambiguous"
+    else:
+        assert tool["workbench_provider"] == {
+            "status": failure,
+            "distribution": "service",
+            "version": "7.2",
+        }
+    data = b"example"
+    handle = client.call(
+        "upload",
+        suffix=".txt",
+        data=base64.b64encode(data).decode(),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )["handle"]
+    check_review(client, tool, {"document": [handle]}, {"copies": 2})
+
+
+def test_falsey_required_provider(tmp_path: Path) -> None:
+    """An empty provider instance must still validate and prepare reviewed data."""
+    client = Client(
+        sys.executable,
+        {
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "CADD_FORGE_DEV_PLUGINS": "demo:Producer",
+            "CADDFORGE_HOST_ROOT": str(tmp_path / "state"),
+        },
+    )
+    (tmp_path / "demo.py").write_text(
+        PRODUCER.replace("setup=Capabilities()", "setup=Capabilities(required=('workbench.v1',))")
+        + """
+from caddforge.host import services
+class Service:
+    def __init__(self,root,tool): self.root=root
+    def __len__(self): return 0
+    def describe(self):
+        if (self.root/"big").exists(): return {"large":"a"*(1024**2)}
+        return {"example":True}
+    def validate(self,values):
+        return Config.model_validate(values),{"validated":True}
+    def prepared(self,config,job,review):
+        assert review["validated"]
+        (self.root/"prepared").touch()
+class Entry:
+    dist=type("Dist",(),{"name":"test-service","version":"1"})
+    def load(self): return Service
+services.metadata=type("Discovery",(),{"entry_points":staticmethod(lambda **kw:[Entry()])})
+"""
+    )
+    tool = check_descriptor(client, "sample/echo")
+    handle = client.call("upload", suffix=".txt", data="", sha256=hashlib.sha256(b"").hexdigest())[
+        "handle"
+    ]
+    review = check_review(client, tool, {"document": [handle]}, {"copies": 2})
+    assert review["snapshot"]["workbench"] == {"validated": True}
+    job = client.call(
+        "submit", key="required", review=review["review"], fingerprint=review["fingerprint"]
+    )["job"]
+    assert (tmp_path / "state" / "prepared").exists()
+    for _ in range(30):
+        if client.call("status", job=job)["status"] == "COMPLETED":
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("Provider job did not finish")
+    (tmp_path / "state" / "big").touch()
+    blocked = next(t for t in client.call("catalog")["tools"] if t["id"] == "sample/echo")
+    assert blocked["workbench_provider"]["status"] == "description_failed"
+    assert "missing:workbench.v1" in blocked["blockers"]["setup"]

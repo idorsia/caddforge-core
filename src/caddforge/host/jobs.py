@@ -70,7 +70,7 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
                 raise ProtocolError("invalid_job_root")
             job.metadata["host_review"] = params["review"]
             job.metadata["section"] = draft.tool.section
-            if draft.provider:
+            if draft.provider is not None:
                 draft.provider.prepared(draft.config, job, draft.snapshot["workbench"])
 
         def committed(job: Job) -> None:

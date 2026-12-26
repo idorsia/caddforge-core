@@ -18,7 +18,7 @@ from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import Registration, scan_tools
 
 from .readiness import Requirements
-from .services import SetupService, service
+from .services import ServiceResolution, service
 
 PROTOCOL = (1, 0)
 
@@ -57,7 +57,9 @@ def host_inputs(plugin: Any) -> tuple[InputPort, ...]:
 
 
 def _describe(
-    registration: Registration, available: frozenset[str], provider: SetupService | None = None
+    registration: Registration,
+    available: frozenset[str],
+    resolution: ServiceResolution | None = None,
 ) -> dict[str, Any]:
     tool = registration.tool
     plugin = tool.plugin
@@ -134,9 +136,16 @@ def _describe(
         "inputs": [asdict(port) for port in inputs],
         "outputs": [asdict(port) for port in outputs],
     }
-    if provider:
+    available = available - {"workbench.v1"}
+    if resolution:
+        contract["workbench_provider"] = {
+            "status": resolution.status,
+            "distribution": resolution.distribution,
+            "version": resolution.version,
+        }
+    if resolution and resolution.provider is not None:
         available = available | {"workbench.v1"}
-        contract["workbench"] = to_jsonable_python(provider.describe())
+        contract["workbench"] = resolution.description
     descriptor = {
         **contract,
         "id": f"{tool.section}/{tool.name}",
@@ -176,11 +185,7 @@ def catalog(*, available: frozenset[str] = frozenset(), root: Path | None = None
     tools = []
     for key, registration in sorted(registrations.items()):
         try:
-            tools.append(
-                _describe(
-                    registration, available, service(root, registration.tool) if root else None
-                )
-            )
+            tools.append(_describe(registration, available, service(root, registration.tool)))
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - isolate third-party providers
             provider = asdict(registration.provider)
             tools.append(

@@ -1518,7 +1518,12 @@ An optional provider registers `workbench.v1` in `caddforge.host_services`.
 It receives the private root and tool and implements `SetupService` in
 `caddforge.host.services`. The tool declares the capability in its setup,
 execution or result requirements. Missing mandatory features block affected
-operations. See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
+operations. For opted-in tools, `workbench_provider` identifies the distribution
+and version when known. Its status is `ready`, `workspace_required`, `absent`,
+`ambiguous`, `invalid_metadata`, `discovery_failed`, `load_failed`,
+`invalid_provider` or `description_failed`. Optional failures preserve the
+basic descriptor. Each encoded Workbench description is limited to 1 MiB. Provider changes invalidate previous review fingerprints.
+See `tests/host_v1` and `tests/test_host_jobs.py` for an independent
 standard-library consumer, offline fixture wheels and a complete round trip.
 
 ### Inspect an environment pack (unreleased)
