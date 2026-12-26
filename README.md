@@ -1580,3 +1580,42 @@ absolute interpreter of a prior v1 Core environment with no producer plugins.
 Run the suite in the new environment, first without GUI and then with a compatible
 Workbench provider. The same client keeps its workspace as the interpreter and
 fixture distribution change.
+
+### Scoped Workbench editors (unreleased)
+
+The workspace bridge advertises `editor`. Tools requiring a saved edit declare
+`editor.v1` in `HostSpec.setup.required`. A trusted Workbench provider describes
+one `workbench.editor` with version 1, an ID and title, the editable setting
+names in `fields`, and the SHA-256 of its UTF-8 document in `sha256`.
+Providers implement `editor_document()`, `editor_start(config)` returning
+portable JSON object state, and `editor_save(config, state)` returning a
+validated patch restricted to these settings. Keep all file access with
+the producer using already validated config bindings. An editor has no
+submission capability. Missing mandatory support blocks setup and execution.
+
+Call `editor` with integer `version=1` and an `action`.
+
+- `start` accepts a valid `draft` containing tool, descriptor fingerprint
+  (`descriptor`), settings and bound inputs. Keep the opaque session and
+  revision in the host. Only the serialized state goes to the editor.
+  Verify the document digest and mount in a dedicated sandboxed iframe
+  allowing scripts only. Never import producer code into the parent.
+- `resume` accepts a session and restores the latest acknowledged state and
+  document. The host owns revision checks, expiry display, save and cancel.
+  The following mutations require the session and exact integer revision.
+- `update` replaces the complete `state` object, marks it dirty and revokes
+  previous reviews. Serialize changes and wait for acknowledgement.
+- `save` validates the acknowledged state with the producer and the resulting
+  draft with the ordinary Workbench. A failure retains the dirty edits.
+  Pass the returned `draft` including its editor receipt to `review`. Only
+  explicit `submit` can start a calculation. Later changes invalidate review.
+- `cancel` removes the session and revokes its receipt. Retain the last
+  saved settings and input handles separately to open a new draft.
+  Sessions expire one hour after creation (Unix `expires` in seconds).
+  Access rejects and removes expired sessions. Call `cleanup` to sweep
+  abandoned sessions, up to 100 deletions per call. Uploaded workspace
+  assets and committed jobs have independent lifetimes.
+
+Document, state and draft each have a 1 MiB encoded JSON limit. Treat
+`editor_busy` as a reason to reload before retrying an edit. On a stale
+descriptor or input, recheck the installed producer and start a new draft.

@@ -41,7 +41,7 @@ def service(root: Path | None, tool: ToolSpec) -> ServiceResolution | None:
     """Resolve a single trusted implementation only for tools that request it."""
     spec = getattr(tool.plugin, "host_spec", None)
     if not any(
-        "workbench.v1" in (*cap.required, *cap.optional)
+        {"workbench.v1", "editor.v1"}.intersection((*cap.required, *cap.optional))
         for cap in (getattr(spec, name, None) for name in ("setup", "execution", "results"))
         if cap
     ):

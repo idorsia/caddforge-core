@@ -17,6 +17,7 @@ from caddforge.plugins import scan_tools
 from .assets import Assets, ProtocolError
 from .catalog import PROTOCOL, HostSpec, catalog
 from .drafts import prepare
+from .editors import editor
 from .jobs import job_action, review, submit
 from .readiness import readiness
 
@@ -24,6 +25,7 @@ MAX_FRAME = 4 * 1024 * 1024
 READ_ONLY = frozenset({"catalog", "readiness"})
 WORKSPACE = frozenset(
     {
+        "editor",
         "upload",
         "download",
         "validate",
@@ -92,6 +94,8 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
     if method == "shutdown":
         return {}
     if root and method in WORKSPACE:
+        if method == "editor":
+            return editor(root, params, features)
         if method == "upload":
             return Assets(root).upload(params)
         if method == "download":

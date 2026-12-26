@@ -136,7 +136,7 @@ def _describe(
         "inputs": [asdict(port) for port in inputs],
         "outputs": [asdict(port) for port in outputs],
     }
-    available = available - {"workbench.v1"}
+    available = available - {"workbench.v1", "editor.v1"}
     if resolution:
         contract["workbench_provider"] = {
             "status": resolution.status,
@@ -146,6 +146,25 @@ def _describe(
     if resolution and resolution.provider is not None:
         available = available | {"workbench.v1"}
         contract["workbench"] = resolution.description
+        editor = (resolution.description or {}).get("editor")
+        if (
+            isinstance(editor, dict)
+            and spec
+            and spec.setup
+            and "editor.v1" in spec.setup.required
+            and type(editor.get("version")) is int
+            and editor["version"] == 1
+            and isinstance(editor.get("fields"), list)
+            and editor["fields"]
+            and all(isinstance(field, str) and field in spec.editable for field in editor["fields"])
+            and isinstance(editor.get("sha256"), str)
+            and len(editor["sha256"]) == 64
+            and all(
+                callable(getattr(resolution.provider, name, None))
+                for name in ("editor_document", "editor_start", "editor_save")
+            )
+        ):
+            available = available | {"editor.v1"}
     descriptor = {
         **contract,
         "id": f"{tool.section}/{tool.name}",
