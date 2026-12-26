@@ -152,6 +152,7 @@ def test_review_submit_and_reconcile(tmp_path: Path) -> None:
     install(tmp_path, 2, evolved)
     (updated,) = discover(json.dumps(client.call("catalog")))
     assert updated["defaults"]["copies"] == 2 and updated["defaults"]["annotate"] is False
+    assert client.call("lookup", **request) == {"phase": "submitted", "job": job}
     assert client.request("submit", **dict(request, key="new"))["error"] == "stale_descriptor"
     assert client.call("submit", **request)["job"] == job
     assert client.call("results", job=job)["snapshot"] == review["snapshot"]
@@ -295,21 +296,40 @@ def test_cancel_and_lost_acknowledgement(tmp_path: Path) -> None:
     }
     review = client.call("review", **draft)
     request = {"review": review["review"], "fingerprint": review["fingerprint"], "key": "retry"}
+    assert "lookup" in client.call("hello", protocol=[1, 0])["capabilities"]
+    assert client.request("lookup", key="retry")["error"] == "invalid_submission"
+    assert client.call("lookup", **request) == {"phase": "unobserved"}
+    assert not (root / "intents").exists() and not (root / "runs").exists()
     job = client.call("submit", **request)["job"]
     try:
         (intent,) = (root / "intents").glob("*/intent.json")
+        from caddforge.core.execution_state import submission_lock
+
+        original = intent.read_bytes()
+        assert client.call("lookup", **request) == {"job": job, "phase": "submitted"}
+        assert (
+            client.request("lookup", **dict(request, fingerprint="wrong"))["error"]
+            == "key_conflict"
+        )
+        with submission_lock(intent.parent):
+            assert client.request("lookup", **request)["error"] == "submission_uncertain"
+        assert intent.read_bytes() == original
         record = json.loads(intent.read_text())
         record["phase"] = "prepared"
         intent.write_text(json.dumps(record))
+        assert client.call("lookup", **request) == {"job": job, "phase": "prepared"}
         assert client.call("submit", **request) == {"job": job, "phase": "prepared"}
         assert client.request("results", job=job)["error"] == "no_committed_result"
         del record["job_id"]
         intent.write_text(json.dumps(record))
         assert client.request("submit", **request)["error"] == "submission_uncertain"
+        assert client.request("lookup", **request)["error"] == "submission_uncertain"
+        intent.write_bytes(original)
         assert len(list(root.glob("runs/*/*/metadata.json"))) == 1
     finally:
         assert client.call("cancel", job=job)["status"] == "CANCELLED"
     assert client.call("status", job=job)["status"] == "CANCELLED"
+    assert client.call("lookup", **request)["job"] == job
     info = tmp_path / "changed-1.dist-info"
     info.mkdir()
     (info / "METADATA").write_text("Name: changed\nVersion: 1\n")
