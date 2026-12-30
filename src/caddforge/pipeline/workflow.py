@@ -484,7 +484,18 @@ class DurablePipelineExecutor(PipelineExecutor):
                 path=getattr(cfg,port.config_field)
                 input_digest=file_sha256(path)
                 expected=review["inputs"][port.name][0].get("asset",{}).get("sha256")
-                if expected and input_digest!=expected:
+                if port.name in stage.inputs:
+                    from caddforge.core.filesystem import copy_verified
+
+                    upstream = stage.inputs[port.name].split(".", 1)[0]
+                    expected = self.ledger[upstream]["bound_sha256"][str(path)]
+                    private = self.root / "linked" / stage.id / port.name / path.name
+                    private.parent.mkdir(parents=True, exist_ok=True)
+                    copy_verified(path, private)
+                    path = private
+                    setattr(cfg, port.config_field, private)
+                    input_digest = file_sha256(private)
+                if not expected or input_digest != expected:
                     raise ValueError("Reviewed stage input changed")
                 item=Item.model_validate(tool.plugin.inspect_host_input(port.name,path,0,review["settings"]))
                 items[port.name]=[item]

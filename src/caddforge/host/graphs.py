@@ -65,6 +65,7 @@ def compile_graph(root: Path, params: dict[str, Any], features: frozenset[str]) 
         plugin = draft.tool.plugin
         if (
             draft.provider
+            or callable(getattr(plugin, "publish_host_results", None))
             or descriptor["spec"]["setup"]["required"]
             or descriptor["blockers"]["results"]
             or descriptor["spec"]["retained_inputs"]
@@ -83,7 +84,7 @@ def compile_graph(root: Path, params: dict[str, Any], features: frozenset[str]) 
         for port in descriptor["outputs"]:
             name = port["name"]
             if name in stage.outputs:
-                if port.get("path_collection_column") or "." in name:
+                if port["kind"] == "directory" or port.get("path_collection_column") or "." in name:
                     raise ProtocolError("unsupported_output")
                 outputs[stage.id + "." + name] = port
                 projected[name] = {"path": port["result_path_key"], "kind": port["kind"]}

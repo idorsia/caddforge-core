@@ -107,6 +107,7 @@ def site(tmp_path: Path):
         sys.executable,
         {
             **os.environ,
+            "USER": "cf" + hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16],
             "SIM": str(tmp_path),
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "PYTHONPATH": str(tmp_path / "installed"),
@@ -341,3 +342,43 @@ def test_worker_refuses_unverified_environment(site, tmp_path, fault):
         assert status["worker"]["compatible"] is False
     elif fault == "interrupted":
         assert not list((tmp_path / "cache").rglob(".caddforge_complete"))
+
+
+def test_linked_stage_rejects_modified_producer(site, tmp_path):
+    import time
+
+    c, draft = site
+    draft.pop("compute")
+    stage = dict(**draft, id="a", outputs=["reply"])
+    graph = dict(
+        version=1,
+        stages=[
+            stage,
+            *[
+                dict(
+                    stage, id=name, inputs={}, links={"document": "a.reply"}, settings={"copies": n}
+                )
+                for n, name in enumerate(("b", "c"), 2)
+            ],
+        ],
+    )
+    review = c.call("review", graph=graph)
+    job = c.call(
+        "submit", key="changed", review=review["review"], fingerprint=review["fingerprint"]
+    )["job"]
+    for _ in range(500):
+        paths = list(tmp_path.rglob("pipeline-stages.json"))
+        if paths:
+            ledger = json.loads(paths[0].read_text())
+            if "b" in ledger and ledger["a"].get("bound_sha256"):
+                Path(next(iter(ledger["a"]["bound_sha256"]))).write_bytes(b"altered")
+                break
+        time.sleep(0.04)
+    else:
+        pytest.fail("second stage never started")
+    for _ in range(35):
+        if c.call("status", job=job)["status"] == "FAILED":
+            break
+        time.sleep(0.4)
+    assert c.call("status", job=job)["status"] == "FAILED"
+    assert "c" not in json.loads(paths[0].read_text())

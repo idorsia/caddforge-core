@@ -212,14 +212,14 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
             row["member"] = member
         if directory in source.parents and source.is_file():
             expected = result.extra.get("host_sha256", {}).get(name)
-            if expected and file_sha256(source) != expected:
+            if name != "result_record" and "host_sha256" in result.extra and (not expected or file_sha256(source) != expected):
                 raise ProtocolError("stale_result")
             attempt = result.extra.get("execution_attempt")
             location = result_location(root, job.id, attempt, name)
             with submission_lock(location):
                 record = location / "asset.json"
                 if not record.exists():
-                    digest = file_sha256(source)
+                    digest = expected or file_sha256(source)
                     producer = None
                     hashes = {
                         **result.extra.get("host_sha256", {}),
