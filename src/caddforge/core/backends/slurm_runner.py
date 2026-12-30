@@ -97,6 +97,9 @@ def run_payload(payload_path: Path) -> None:
                 local_start_ticks=process_start_ticks(os.getpid()),
             )
             context = local_runtime_context(job)
+        if job.backend=="slurm" and job.metadata.get("host_compute"):
+            from caddforge.host.scheduler import probe
+            probe(job.run_directory,job.metadata["host_compute"])
         result = execute_job(job, run_callable, context, registry_path=registry_path)
         if result.status != JobStatus.COMPLETED:
             raise JobExecutionError(result)

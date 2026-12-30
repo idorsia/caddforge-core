@@ -69,6 +69,13 @@ def _scope(draft: Draft) -> str:
 @contextmanager
 def reviewed(root: Path, params: dict[str, Any], features: frozenset[str]) -> Iterator[Draft]:
     """Keep the accepted revision stable through review or submission acknowledgement."""
+    if "graph" in params:
+        from .graphs import compile_graph
+
+        if set(params) != {"graph"}:
+            raise ProtocolError("invalid_graph")
+        yield compile_graph(root, params["graph"], features)
+        return
     draft = prepare(root, params, features, execute=True)
     descriptor = draft.snapshot["descriptor"]
     proof = params.get("editor")

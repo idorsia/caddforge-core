@@ -395,6 +395,9 @@ class DurablePipelineExecutor(PipelineExecutor):
         super()._annotate_stage_job(job, stage_id, shard_index=shard_index)
         job.metadata["parent_job_id"] = self.pipeline_job.id
         job.metadata["distribution_stage"] = True
+        review=self.pipeline_job.metadata.get("host_stages",{}).get(stage_id)
+        if review and job.backend=="slurm":
+            job.metadata["host_compute"]=review["compute"]
         job.metadata["job_name"] = f"{stage_id.title()} · {self.config.pipeline.name}"
         parent = get_job(self.pipeline_job.id, registry_path=self.registry) or self.pipeline_job
         parent.metadata.setdefault("child_job_ids", []).append(job.id)
@@ -469,6 +472,27 @@ class DurablePipelineExecutor(PipelineExecutor):
         digest = hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()
         prior = self.ledger.get(stage.id, {})
         cfg = tool.config_cls.model_validate(raw)
+        review=self.pipeline_job.metadata.get("host_stages",{}).get(stage.id)
+        if review:
+            from caddforge.host.bindings import Item,validate_bindings
+            from caddforge.host.catalog import host_inputs
+            evidence={}
+            items={}
+            for port in host_inputs(tool.plugin):
+                if port.name not in review["inputs"]:
+                    continue
+                path=getattr(cfg,port.config_field)
+                digest=file_sha256(path)
+                expected=review["inputs"][port.name][0].get("asset",{}).get("sha256")
+                if expected and digest!=expected:
+                    raise ValueError("Reviewed stage input changed")
+                item=Item.model_validate(tool.plugin.inspect_host_input(port.name,path,0,review["settings"]))
+                items[port.name]=[item]
+                evidence[port.name]=[dict(asset=dict(sha256=digest),item=item.model_dump(mode="json"))]
+            validate_bindings(host_inputs(tool.plugin),items)
+            preview=getattr(tool.plugin,"review_host_inputs",None)
+            if callable(preview):
+                preview(cfg,evidence)
         policy = getattr(tool.plugin, "input_fingerprint", None)
         input_sha256 = (
             policy(cfg)
@@ -586,6 +610,10 @@ class DurablePipelineExecutor(PipelineExecutor):
             for ref in downstream.inputs.values()
             if ref.startswith(stage.id + ".")
         }
+        if review:
+            bound=set(artifacts)
+            if any(Path(job.run_directory).resolve() not in ref.path.resolve().parents for ref in artifacts.values()):
+                raise ValueError("Unowned stage output")
         self.ledger[stage.id].update(
             phase="completed",
             bound_sha256={str(artifacts[a].path): file_sha256(artifacts[a].path) for a in bound},

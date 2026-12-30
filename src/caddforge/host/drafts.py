@@ -20,6 +20,7 @@ from caddforge.core.tool import ToolSpec
 from caddforge.core.runtime_inputs import selector_parts
 from caddforge.plugins import scan_tools
 
+from . import scheduler
 from .assets import Assets, ProtocolError, issued_result
 from .bindings import Item, validate_bindings
 from .catalog import _describe, fingerprint, host_inputs
@@ -62,7 +63,12 @@ def environment(tool: ToolSpec, distribution: str | None) -> str:
 
 
 def prepare(
-    root: Path, params: dict[str, Any], features: frozenset[str], *, execute: bool
+    root: Path,
+    params: dict[str, Any],
+    features: frozenset[str],
+    *,
+    execute: bool,
+    deferred: dict[str, Any] | None = None,
 ) -> Draft:
     """Bind opaque handles using producer inspection and enforce local compute policy."""
     key = params.get("tool")
@@ -99,6 +105,23 @@ def prepare(
     items: dict[str, list[Item]] = {}
     evidence = {}
     leaves: dict[str, tuple[list[str], Path]] = {}
+    for name, output in (deferred or {}).items():
+        port = ports.get(name)
+        if (
+            not port
+            or port.kind != output["kind"]
+            or port.semantics.binding != "file"
+            or port.semantics.paired_group
+        ):
+            raise ProtocolError("incompatible_link")
+        fmt = output["semantics"]["format"]
+        if fmt not in port.semantics.formats:
+            raise ProtocolError("incompatible_link")
+        items[name] = [Item(format=fmt, records=("pending",))]
+        evidence[name] = [{"pending": True}]
+        value = root / "deferred" / (fingerprint(output) + "." + fmt)
+        allowed.add(value)
+        data[port.config_field] = value
     for name, handles in bindings.items():
         port = ports[name]
         binding = port.semantics.binding
@@ -177,7 +200,9 @@ def prepare(
         validate_bindings(tuple(ports.values()), items)
     except ValueError as exc:
         raise ProtocolError("invalid_binding") from exc
-    policy = BaseConfig(job_name="host", registry_path=root / "registry.sqlite")
+    policy, compute = scheduler.policy(
+        root, params, registration.provider.distribution, spec.requirements, evidence
+    )
     payload = {**deepcopy(data), **policy.model_dump()}
     details = {}
     if provider is not None:
@@ -200,7 +225,13 @@ def prepare(
     scientific = {name: value for name, value in config if name not in BaseConfig.model_fields}
     if any(getattr(config, k) != v for k, v in policy) or _paths(scientific) - allowed:
         raise ProtocolError("compute_policy_violation")
-    if execute:
+    preview = getattr(tool.plugin, "review_host_inputs", None)
+    if callable(preview) and not deferred:
+        reports["producer"] = preview(config, deepcopy(evidence))
+    if policy.backend == "slurm":
+        reports["login"] = {"status": "ready"}
+        reports["allocated"] = {"status": "unknown", "reason": "pending_worker_probe"}
+    elif execute:
         local = readiness(spec.requirements, "local", bound_inputs=frozenset(evidence))
         if local.status != "ready":
             raise ProtocolError("local_not_ready")
@@ -211,7 +242,7 @@ def prepare(
         "environment": environment(tool, registration.provider.distribution),
         "inputs": evidence,
         "settings": normalized,
-        "compute": "local",
+        "compute": compute,
         "workbench": details,
         "readiness": reports,
         "config_fingerprint": fingerprint(config.model_dump(mode="json")),

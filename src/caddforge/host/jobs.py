@@ -14,7 +14,7 @@ from caddforge.core.execution_state import TERMINAL, submission_lock
 from caddforge.core.filesystem import atomic_write_json, file_sha256
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_control import cancel_workflow_job
-from caddforge.core.job_logs import iter_job_log_sources
+from . import monitor
 from caddforge.core.lifecycle import JobPreparationError
 from caddforge.core.status_refresh import get_refreshed_job
 
@@ -80,6 +80,15 @@ def lookup(root: Path, params: dict[str, Any]) -> dict[str, Any]:
     token(params["review"])
     if not re.fullmatch(r"[0-9a-f]{64}", params["fingerprint"]):
         raise ProtocolError("invalid_submission")
+    if result:
+        from caddforge.core.job_registry import get_job
+
+        job = get_job(result["job"], registry_path=root / "registry.sqlite")
+        if job and job.metadata.get("host_compute"):
+            state = monitor.scheduler_state(root, job)
+            result.update(state)
+            if state["scheduler_id"]:
+                result["phase"] = "submitted"
     return result or {"phase": "unobserved"}
 
 
@@ -107,7 +116,18 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
             def prepared(job: Job) -> None:
                 if not Path(job.run_directory).resolve().is_relative_to(root / "runs"):
                     raise ProtocolError("invalid_job_root")
+                if "graph" in draft.snapshot:
+                    job.metadata["host_stages"] = {
+                        k: {
+                            "compute": v["compute"],
+                            "settings": v["settings"],
+                            "inputs": v["inputs"],
+                        }
+                        for k, v in draft.snapshot["stages"].items()
+                    }
                 job.metadata["host_review"] = params["review"]
+                if draft.config.backend == "slurm":
+                    job.metadata["host_compute"] = draft.snapshot["compute"]
                 job.metadata["section"] = draft.tool.section
                 # Preserve the reviewed digests across asynchronous worker dispatch.
                 job.metadata["host_input_sha256"] = {
@@ -126,7 +146,7 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
                 job = submit_workflow(
                     workflow,
                     draft.config,
-                    backend_name="local",
+                    backend_name=draft.config.backend,
                     runs_root=root / "runs",
                     registry_path=root / "registry.sqlite",
                     submission_cwd=root,
@@ -225,34 +245,25 @@ def job_action(root: Path, method: str, params: dict[str, Any]) -> dict[str, Any
         or not Path(job.run_directory).resolve().is_relative_to(root / "runs")
     ):
         raise ProtocolError("unknown_job")
-    if method == "cancel" and job.status not in TERMINAL:
+    if method.startswith("pipeline.") or (method == "results" and job.metadata.get("host_stages")):
+        from .graphs import action
+
+        return action(root, job, method, params)
+    state = {}
+    if job.metadata.get("host_compute") and method in ("status", "cancel"):
+        state = monitor.scheduler_state(root, job, cancel=method == "cancel")
+        if method == "cancel":
+            job = get_refreshed_job(key, registry_path=registry)
+            state = monitor.scheduler_state(root, job)
+    elif method == "cancel" and job.status not in TERMINAL:
         cancel_workflow_job(job, BaseConfig(registry_path=registry))
     if method == "results":
         return _results(root, job, params)
     if method == "logs":
-        offset, limit = page(params, 65536)
-        sources = list(iter_job_log_sources(job))
-        index = params.get("source", 0)
-        if type(index) is not int or not 0 <= index < len(sources):
-            raise ProtocolError("invalid_log")
-        source = sources[index]
-        if not source.path.is_relative_to(root / "runs"):
-            raise ProtocolError("invalid_log")
-        data = b""
-        if source.path.is_file():
-            with source.path.open("rb") as stream:
-                stream.seek(offset)
-                data = stream.read(limit)
-        return {
-            "source": index,
-            "label": source.label,
-            "count": len(sources),
-            "text": data.decode(errors="replace"),
-            "next": offset + len(data),
-        }
+        return monitor.logs(root, job, params)
     return {
-        "job": job.id,
-        "status": job.status.value,
+        **monitor.status(root, job, params),
+        **state,
         "recovery": []
         if job.status in TERMINAL
         else [{"method": "submit", "requires": "identical_request"}],
