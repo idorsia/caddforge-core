@@ -88,6 +88,28 @@ def test_flat_resume_retains_identity_compute_and_history_and_submits_once(tmp_p
     assert json.loads((Path(job.run_directory) / "config.json").read_text())["value"] == 19
 
 
+def test_replay_while_resumed_worker_registers_a_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replay the receipt even when a new review cannot yet verify the family."""
+    job, registry, runs, _ = fixture(tmp_path, monkeypatch)
+    paths = dict(registry_path=registry, runs_root=runs)
+    fingerprint = plan_job_resume(job, **paths).fingerprint
+    request = dict(**paths, expected_fingerprint=fingerprint, local_async=False)
+    key = "resume-while-registering"
+    resumed = resume_recorded_job(job, **request, idempotency_key=key)
+    resumed.metadata["child_job_ids"] = ["registering"]
+    resumed.save_metadata(Path(resumed.run_directory) / "metadata.json")
+    record_job(resumed, registry)
+
+    assert resume_recorded_job(job, **request, idempotency_key=key).id == job.id
+    with pytest.raises(ValueError, match="different review"):
+        resume_recorded_job(job, **paths, idempotency_key=key, expected_fingerprint="changed")
+    with pytest.raises(ValueError, match="outside"):
+        resume_recorded_job(job, **dict(request, runs_root=tmp_path / "other"), idempotency_key=key)
+    with pytest.raises(ValueError, match="missing from the registry"):
+        resume_recorded_job(job, **request, idempotency_key="new-resume-intent")
+    assert FlatWorkflow.calls == [job.id]
+
+
 def test_changed_plan_or_foreign_directory_cannot_resume(tmp_path, monkeypatch):
     job, registry, runs, _ = fixture(tmp_path, monkeypatch)
     plan = plan_job_resume(job, registry_path=registry, runs_root=runs)

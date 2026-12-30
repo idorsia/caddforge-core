@@ -68,11 +68,9 @@ def check_resume_guard() -> None:
         callback()
 
 
-def _inputs(job: Job, registry_path: Path, runs_root: Path):
-    from caddforge.plugins import get_tool
-
-    from .job_registry import get_job, get_job_tree
-    from .job_restart import load_recorded_config
+def _registered_job(job: Job, registry_path: Path, runs_root: Path) -> Job:
+    """Resolve the owned registry entry before reading its resume intents."""
+    from .job_registry import get_job
 
     current = get_job(job.id, registry_path=registry_path)
     if current is None or current.run_directory is None:
@@ -80,6 +78,16 @@ def _inputs(job: Job, registry_path: Path, runs_root: Path):
     root = Path(current.run_directory).resolve()
     if not root.is_relative_to(runs_root.resolve()) or root == runs_root.resolve():
         raise ValueError("Resume source is outside the workspace")
+    return current
+
+
+def _inputs(current: Job, registry_path: Path):
+    from caddforge.plugins import get_tool
+
+    from .job_registry import get_job_tree
+    from .job_restart import load_recorded_config
+
+    root = Path(current.run_directory).resolve()
     tool = get_tool(current.metadata.get("section", ""), current.tool_name)
     spec = getattr(tool.plugin, "resume_spec", None)
     if (current.metadata.get("distribution_stage") or current.metadata.get("distribution_requested")) and (Path(current.run_directory) / "distribution-plan.json").is_file():
@@ -146,7 +154,8 @@ def plan_job_resume(job: Job, *, registry_path: Path, runs_root: Path,
     """Inspect bounded records and native handles; never execute scientific work."""
     from .execution import build_backend
 
-    current, jobs, cfg, spec, _ = _inputs(job, registry_path, runs_root)
+    current = _registered_job(job, registry_path, runs_root)
+    current, jobs, cfg, spec, _ = _inputs(current, registry_path)
     blockers = []
     versions = []
     if owner_job_id is not None:
@@ -248,7 +257,7 @@ def resume_recorded_job(
 
     if not 16 <= len(idempotency_key) <= 200:
         raise ValueError("Resume requires an idempotency key of 16..200 characters")
-    current, _, cfg, spec, tool = _inputs(job, registry_path, runs_root)
+    current = _registered_job(job, registry_path, runs_root)
     root = Path(current.run_directory)
     with submission_lock(root, lock_name=".resume.lock"):
         intent = (
@@ -257,6 +266,8 @@ def resume_recorded_job(
             / (hashlib.sha256(idempotency_key.encode()).hexdigest() + ".json")
         )
         record = json.loads(intent.read_text()) if intent.exists() else {}
+        if record.get("job_id", current.id) != current.id:
+            raise ValueError("Resume key belongs to a different job")
         if record and record.get("fingerprint") != expected_fingerprint:
             raise ValueError("Resume key belongs to a different review")
         if record.get("phase") == "submitted":
@@ -265,6 +276,9 @@ def resume_recorded_job(
             raise ExecutionUncertainError(
                 "Previous resume acknowledgement is uncertain; reconcile before retrying"
             )
+        # A submitted attempt may already be declaring new children. Only a
+        # new submission needs a consistent snapshot of the execution family.
+        current, _, cfg, spec, tool = _inputs(current, registry_path)
         checked = False
 
         def guard() -> None:
