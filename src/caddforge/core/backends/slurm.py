@@ -233,17 +233,27 @@ class SlurmBackend(Backend):
         # Persist initial metadata and registry entry before submission.
         job.status = JobStatus.PENDING
         job.save_metadata(run_dir / "metadata.json")
+        if job.metadata.get("job_kind")=="pipeline":
+            from ..execution_family import Family
+            family=Family(run_dir)
+            if job.id in family.entries():
+                family.record(job)
         record_job(job, registry_path=self.registry_path)
 
         self._write_payload(payload_path, job, run_callable)
         self._write_script(script_path, payload_path, run_dir)
 
         set_phase(job, "submitting")
+        original_options=self.sbatch_options
+        if job.metadata.get("host_compute"):
+            self.sbatch_options=[*original_options,"--job-name=cf-"+job.metadata["attempt_id"]]
         try:
             slurm_job_id = self._submit_script(script_path, run_dir)
         except SubmissionRejectedError:
             set_phase(job, "rejected")
             raise
+        finally:
+            self.sbatch_options=original_options
         # Keep the submission intent if acknowledgement/handle persistence fails.
         save_handle(job, slurm_job_id=slurm_job_id)
         job.metadata.setdefault("backend", self.name)
@@ -381,6 +391,10 @@ class SlurmBackend(Backend):
         identifier = job.metadata.get("slurm_job_id")
         if not identifier:
             state = read_state(job)
+            if job.metadata.get("host_compute") and state.get("phase") in {"submitting","uncertain"}:
+                identifier=self.find_attempt(state["attempt_id"])
+                if identifier:
+                    save_handle(job,slurm_job_id=identifier)
             intent_path = state.get("array_intent")
             if intent_path:
                 path = Path(intent_path)
@@ -403,11 +417,49 @@ class SlurmBackend(Backend):
                     save_handle(job, slurm_job_id=identifier, slurm_array_job_id=array_id, slurm_array_task_id=index)
         return SlurmJobHandle(job.id, str(identifier)) if identifier else None
 
+    def find_attempt(self, attempt: str) -> str | None:
+        """Adopt one exact allocation match. Missing observations prove nothing."""
+        import getpass
+        name="cf-"+attempt
+        user=getpass.getuser()
+        matches=set()
+        for command in ([self.squeue_path,"-h","-u",user,"-n",name,"-o","%i|%j"],
+                        [self.sacct_path,"-X","-n","-P","-u",user,"--name",name,"-S","now-30days","-o","JobIDRaw,JobName"]):
+            try:
+                response=subprocess.run(command,capture_output=True,text=True,timeout=10)
+            except (OSError,subprocess.TimeoutExpired):
+                return None
+            if response.returncode:
+                return None
+            for row in response.stdout.splitlines():
+                number,_,label=row.strip().partition("|")
+                if number.isdecimal() and label==name:
+                    matches.add(number)
+        return matches.pop() if len(matches)==1 else None
+
     def observe_status(self, job: Job) -> JobStatus | None:
         handle = self.restore_handle(job)
         if handle is None:
             return None
-        state = self._query_sacct(handle.slurm_job_id) or self._query_squeue(handle.slurm_job_id)
+        try:
+            state = self._query_sacct(handle.slurm_job_id) or self._query_squeue(handle.slurm_job_id)
+        except (OSError,subprocess.TimeoutExpired):
+            return None
+        return self._observed_state(state,strict=bool(job.metadata.get("host_compute")))
+
+    def _observed_state(self, state:str|None, *, strict:bool)->JobStatus|None:
+        """Unrecognized scheduler extensions are never terminal evidence for Host jobs."""
+        if state and not state.strip():
+            return None
+        if state and strict:
+            native=state.split()[0].split("+")[0].upper()
+            if native in {"REQUEUED","REQUEUE_HOLD","REQUEUE_FED","SPECIAL_EXIT"}:
+                return JobStatus.PENDING
+            if native in {"SIGNALING","STAGE_OUT","STOPPED"}:
+                return JobStatus.RUNNING
+            if self._map_slurm_state(state)==JobStatus.FAILED and native not in {
+                "FAILED","BOOT_FAIL","DEADLINE","NODE_FAIL","OUT_OF_MEMORY","TIMEOUT","PREEMPTED","REVOKED"}:
+                return None
         return self._map_slurm_state(state) if state else None
 
     def observe_statuses(self, jobs: list[Job]) -> dict[str, JobStatus | None]:
@@ -415,6 +467,7 @@ class SlurmBackend(Backend):
         handles = {job.id: self.restore_handle(job) for job in jobs}
         result = {job.id: None for job in jobs}
         identifiers = list(dict.fromkeys(h.slurm_job_id for h in handles.values() if h is not None))
+        strict=any(j.metadata.get("host_compute") for j in jobs)
         states = {}
         for start in range(0, len(identifiers), 500):
             batch = identifiers[start : start + 500]
@@ -436,7 +489,7 @@ class SlurmBackend(Backend):
                     for line in accounting.stdout.splitlines():
                         pieces = line.strip().split("|")
                         if len(pieces) >= 2 and pieces[0] in batch:
-                            states[pieces[0]] = self._map_slurm_state(pieces[1])
+                            states[pieces[0]] = self._observed_state(pieces[1], strict=strict)
                 missing = [identifier for identifier in batch if identifier not in states]
                 if missing:
                     queued = subprocess.run(
@@ -449,7 +502,7 @@ class SlurmBackend(Backend):
                         for line in queued.stdout.splitlines():
                             pieces = line.strip().split("|")
                             if len(pieces) == 2 and pieces[0] in missing:
-                                states[pieces[0]] = self._map_slurm_state(pieces[1])
+                                states[pieces[0]] = self._observed_state(pieces[1], strict=strict)
             except (OSError, subprocess.TimeoutExpired):
                 continue  # Missing observations remain uncertain.
         for identifier, handle in handles.items():
@@ -514,7 +567,7 @@ class SlurmBackend(Backend):
             handle.slurm_job_id
         )
 
-    def cancel(self, handle: SlurmJobHandle) -> None:
+    def cancel(self, handle: SlurmJobHandle, *, persist: bool=True) -> None:
         """Cancel a submitted Slurm job.
 
         Args:
@@ -525,12 +578,12 @@ class SlurmBackend(Backend):
         """
         result = subprocess.run(
             [self.scancel_path, handle.slurm_job_id],
-            capture_output=True,
+            capture_output=True, timeout=15,
             text=True,
         )
         if result.returncode != 0:
             raise RuntimeError(f"Failed to cancel Slurm job {handle.slurm_job_id}: {result.stderr}")
-        if self.registry_path:
+        if persist and self.registry_path:
             update_status(handle.job_id, JobStatus.CANCELLED, registry_path=self.registry_path)
             self._sync_metadata_file(handle.job_id)
 
@@ -648,6 +701,11 @@ class SlurmBackend(Backend):
         """Prepare env-pack setup commands and provenance before submission."""
         if self.env_pack_path is None:
             return
+        reviewed = job.metadata.get("host_compute")
+        if reviewed:
+            self._env_pack_sha256 = reviewed["pack"]["sha256"]
+            self._env_pack_digest_source="review"
+            self._env_cache_key=self._build_env_cache_key(self.env_pack_path.name,self._env_pack_sha256)
         if self.env_cache_enabled and self._env_pack_sha256 is None:
             self._env_pack_sha256, self._env_pack_digest_source = self._resolve_env_pack_digest(
                 self.env_pack_path
@@ -660,6 +718,14 @@ class SlurmBackend(Backend):
             self._env_pack_sha256 or "",
             self._env_cache_key or "",
         )
+        if reviewed:
+            self.setup_commands[2:2]=[
+                'unset PYTHONPATH PYTHONHOME',
+                'export PYTHONNOUSERSITE=1',
+                '[[ -n "${SLURM_JOB_ID:-}" ]] || exit 1',
+                'echo "$ENV_PACK_SHA256  $ENV_PACK_SOURCE" | sha256sum -c - >/dev/null',
+                'export CADDFORGE_PACK_OUTCOME=reused' if self.env_cache_enabled else 'export CADDFORGE_PACK_OUTCOME=private',
+            ]
         job.metadata["slurm_env_pack"] = {
             "path": str(self.env_pack_path),
             "sha256": self._env_pack_sha256,
@@ -726,10 +792,15 @@ class SlurmBackend(Backend):
                 [
                     'CADD_FORGE_ENV_ROOT="$SLURM_TMPDIR/caddforge_env"',
                     'mkdir -p "$CADD_FORGE_ENV_ROOT"',
+                    'if [[ -n "$ENV_PACK_SHA256" ]]; then',
+                    '  cp -- "$ENV_PACK_SOURCE" "$SLURM_TMPDIR/verified.tar.gz"',
+                    '  ENV_PACK_SOURCE="$SLURM_TMPDIR/verified.tar.gz"',
+                    '  echo "$ENV_PACK_SHA256  $ENV_PACK_SOURCE" | sha256sum -c - >/dev/null',
+                    'fi',
                     'tar -xzf "$ENV_PACK_SOURCE" -C "$CADD_FORGE_ENV_ROOT"',
                     'if [[ -f "$CADD_FORGE_ENV_ROOT/bin/conda-unpack" ]]; then',
                     '  "$CADD_FORGE_ENV_ROOT/bin/python" '
-                    '"$CADD_FORGE_ENV_ROOT/bin/conda-unpack" || true',
+                    '"$CADD_FORGE_ENV_ROOT/bin/conda-unpack" || [[ -z "$ENV_PACK_SHA256" ]]',
                     "fi",
                 ]
             )
@@ -814,6 +885,7 @@ class SlurmBackend(Backend):
                     '        "$(cat "$CADD_FORGE_ENV_ROOT/.caddforge_complete" '
                     '2>/dev/null || true)" != "$ENV_PACK_SHA256" ]]; then',
                     '    rm -rf -- "$CADD_FORGE_ENV_ROOT"',
+                    '    export CADDFORGE_PACK_OUTCOME=installed',
                     '    ENV_STAGE="$ENV_CACHE_STAGING/$ENV_CACHE_KEY.${SLURM_JOB_ID:-manual}.$$"',
                     '    rm -rf -- "$ENV_STAGE"',
                     "    (",
@@ -990,18 +1062,21 @@ class SlurmBackend(Backend):
         ]
         import os
         from ..execution_family import CURRENT
-        controller = CURRENT.get() is not None
+        host_attempt = any(o.startswith("--job-name=cf-") for o in self.sbatch_options)
+        controller = CURRENT.get() is not None or host_attempt
         environment = {key: value for key, value in os.environ.items()
                        if not controller or (not key.startswith("SBATCH_") and key not in {
                            "SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU", "SLURM_MEM_PER_GPU",
                            "SLURM_CPUS_PER_TASK", "SLURM_TRES_PER_TASK"})}
         result = subprocess.run(cmd, capture_output=True, text=True, env=environment, timeout=60)
         if result.returncode != 0:
+            if host_attempt:
+                raise RuntimeError("Scheduler acknowledgement unavailable")
             raise SubmissionRejectedError(f"sbatch submission failed: {result.stderr.strip()}")
 
         job_id_output = result.stdout.strip()
         slurm_job_id = job_id_output.split(";")[0]
-        if not slurm_job_id:
+        if not slurm_job_id or (host_attempt and not slurm_job_id.isdecimal()):
             raise RuntimeError(f"Could not parse Slurm job id from sbatch output: {job_id_output}")
         return slurm_job_id
 
@@ -1023,7 +1098,7 @@ class SlurmBackend(Backend):
                 slurm_job_id,
                 "--parsable2",
             ],
-            capture_output=True,
+            capture_output=True, timeout=15,
             text=True,
         )
         if result.returncode != 0 or not result.stdout.strip():
@@ -1041,7 +1116,7 @@ class SlurmBackend(Backend):
         """
         result = subprocess.run(
             [self.squeue_path, "-h", "-j", slurm_job_id, "-o", "%T"],
-            capture_output=True,
+            capture_output=True, timeout=15,
             text=True,
         )
         if result.returncode != 0 or not result.stdout.strip():

@@ -7,6 +7,8 @@ from .catalog import Capabilities, HostSpec, RetainedSource, catalog
 from .readiness import Readiness, Requirement, Requirements, readiness
 from .records import Association, Record, assess_records
 
+PRODUCER_REVIEW_VERSION = 1
+
 __all__ = [
     "Association",
     "Capabilities",

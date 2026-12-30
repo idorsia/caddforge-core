@@ -14,10 +14,11 @@ from caddforge.core.execution_state import TERMINAL, submission_lock
 from caddforge.core.filesystem import atomic_write_json, file_sha256
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_control import cancel_workflow_job
-from caddforge.core.job_logs import iter_job_log_sources
+from caddforge.core.job_registry import get_job
 from caddforge.core.lifecycle import JobPreparationError
-from caddforge.core.status_refresh import get_refreshed_job
+from caddforge.core.status_refresh import refresh_job_status
 
+from . import monitor
 from .assets import Assets, ProtocolError, page, result_location, token
 from .catalog import fingerprint
 from .editors import reviewed
@@ -80,6 +81,13 @@ def lookup(root: Path, params: dict[str, Any]) -> dict[str, Any]:
     token(params["review"])
     if not re.fullmatch(r"[0-9a-f]{64}", params["fingerprint"]):
         raise ProtocolError("invalid_submission")
+    if result:
+        job = get_job(result["job"], registry_path=root / "registry.sqlite")
+        if job and job.metadata.get("host_compute"):
+            state = monitor.scheduler_state(root, job)
+            result.update(state)
+            if state["scheduler_id"]:
+                result["phase"] = "submitted"
     return result or {"phase": "unobserved"}
 
 
@@ -107,7 +115,34 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
             def prepared(job: Job) -> None:
                 if not Path(job.run_directory).resolve().is_relative_to(root / "runs"):
                     raise ProtocolError("invalid_job_root")
+                if "graph" in draft.snapshot:
+                    job.metadata["host_stages"] = {
+                        k: {
+                            "compute": v["compute"],
+                            "settings": v["settings"],
+                            "inputs": v["inputs"],
+                        }
+                        for k, v in draft.snapshot["stages"].items()
+                    }
                 job.metadata["host_review"] = params["review"]
+                if callable(getattr(draft.tool.plugin, "publish_host_results", None)):
+                    job.metadata["host_projection"] = True
+                    job.metadata["host_preparation"] = draft.snapshot["readiness"].get(
+                        "producer", {}
+                    )
+                    job.metadata["host_sources"] = {
+                        name: [entry["asset"].get("producer") for entry in entries]
+                        for name, entries in draft.snapshot["inputs"].items()
+                        if entries and "asset" in entries[0]
+                    }
+                if "descriptor" in draft.snapshot:
+                    job.metadata["host_outputs"] = [
+                        p["result_path_key"]
+                        for p in draft.snapshot["descriptor"]["outputs"]
+                        if p["result_path_key"] != "result_record"
+                    ]
+                if draft.config.backend == "slurm":
+                    job.metadata["host_compute"] = draft.snapshot["compute"]
                 job.metadata["section"] = draft.tool.section
                 # Preserve the reviewed digests across asynchronous worker dispatch.
                 job.metadata["host_input_sha256"] = {
@@ -126,7 +161,7 @@ def submit(root: Path, params: dict[str, Any], features: frozenset[str]) -> dict
                 job = submit_workflow(
                     workflow,
                     draft.config,
-                    backend_name="local",
+                    backend_name=draft.config.backend,
                     runs_root=root / "runs",
                     registry_path=root / "registry.sqlite",
                     submission_cwd=root,
@@ -161,6 +196,8 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
     offset, limit = page(params)
     entries = [("metric", name) for name in sorted(result.metrics)]
     declared = {port["result_path_key"] for port in snapshot["descriptor"]["outputs"]}
+    members = result.extra.get("host_members", {})
+    declared |= {k for k, v in members.items() if v["port"] in declared}
     entries.extend(("artifact", name) for name in sorted(declared.intersection(result.paths)))
     rows = []
     directory = Path(job.run_directory).resolve()
@@ -169,16 +206,25 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
             rows.append({"kind": kind, "name": name, "value": result.metrics[name]})
             continue
         source = (directory / result.paths[name]).resolve()
+        member = members.get(name, {})
         row = {"kind": kind, "name": name, "available": False}
+        if member:
+            row["member"] = member
         if directory in source.parents and source.is_file():
+            expected = result.extra.get("host_sha256", {}).get(name)
+            if name != "result_record" and "host_sha256" in result.extra and (not expected or file_sha256(source) != expected):
+                raise ProtocolError("stale_result")
             attempt = result.extra.get("execution_attempt")
             location = result_location(root, job.id, attempt, name)
             with submission_lock(location):
                 record = location / "asset.json"
                 if not record.exists():
-                    digest = file_sha256(source)
+                    digest = expected or file_sha256(source)
                     producer = None
-                    hashes = result.extra.get("retained_sha256", {})
+                    hashes = {
+                        **result.extra.get("host_sha256", {}),
+                        **result.extra.get("retained_sha256", {}),
+                    }
                     if (
                         job.status == result.status == JobStatus.COMPLETED
                         and descriptor["id"] == f"{job.metadata.get('section')}/{job.tool_name}"
@@ -186,7 +232,7 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
                         and isinstance(hashes, dict)
                         and name in hashes
                         and any(
-                            port["result_path_key"] == name
+                            port["result_path_key"] == member.get("port", name)
                             and (port.get("semantics") or {}).get("reusable") is True
                             for port in descriptor["outputs"]
                         )
@@ -199,6 +245,7 @@ def _results(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
                             "job": job.id,
                             "result_path_key": name,
                             "sha256": digest,
+                            **({"member": member} if member else {}),
                         }
                     asset = Assets(root).publish(source, source.suffix, digest, producer=producer)
                     atomic_write_json(record, asset)
@@ -218,41 +265,37 @@ def job_action(root: Path, method: str, params: dict[str, Any]) -> dict[str, Any
     if not isinstance(key, str) or not key:
         raise ProtocolError("invalid_job")
     registry = root / "registry.sqlite"
-    job = get_refreshed_job(key, registry_path=registry)
+    job = get_job(key, registry_path=registry)
     if (
         not job
         or not job.metadata.get("host_review")
         or not Path(job.run_directory).resolve().is_relative_to(root / "runs")
     ):
         raise ProtocolError("unknown_job")
-    if method == "cancel" and job.status not in TERMINAL:
+    job = refresh_job_status(job, registry_path=registry, allow_legacy_finalizer=False)
+    if method.startswith("pipeline.") or (method == "results" and job.metadata.get("host_stages")):
+        from .graphs import action
+
+        return action(root, job, method, params)
+    state = {}
+    if job.metadata.get("host_compute") and method in ("status", "cancel"):
+        state = monitor.scheduler_state(root, job, cancel=method == "cancel")
+        if method == "cancel":
+            job = refresh_job_status(job, registry_path=registry, allow_legacy_finalizer=False)
+            confirmation = monitor.scheduler_state(root, job)
+            if state["uncertain"] and confirmation["pin"] == "held":
+                confirmation["uncertain"] = True
+                confirmation["cancel_confirmed"] = False
+            state = confirmation
+    elif method == "cancel" and job.status not in TERMINAL:
         cancel_workflow_job(job, BaseConfig(registry_path=registry))
     if method == "results":
         return _results(root, job, params)
     if method == "logs":
-        offset, limit = page(params, 65536)
-        sources = list(iter_job_log_sources(job))
-        index = params.get("source", 0)
-        if type(index) is not int or not 0 <= index < len(sources):
-            raise ProtocolError("invalid_log")
-        source = sources[index]
-        if not source.path.is_relative_to(root / "runs"):
-            raise ProtocolError("invalid_log")
-        data = b""
-        if source.path.is_file():
-            with source.path.open("rb") as stream:
-                stream.seek(offset)
-                data = stream.read(limit)
-        return {
-            "source": index,
-            "label": source.label,
-            "count": len(sources),
-            "text": data.decode(errors="replace"),
-            "next": offset + len(data),
-        }
+        return monitor.logs(root, job, params)
     return {
-        "job": job.id,
-        "status": job.status.value,
+        **monitor.status(root, job, params),
+        **state,
         "recovery": []
         if job.status in TERMINAL
         else [{"method": "submit", "requires": "identical_request"}],

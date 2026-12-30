@@ -206,3 +206,21 @@ Producer.host_spec=Producer.host_spec.model_copy(update={"retained_inputs":{"doc
     )
     tool = next(t for t in client.call("catalog")["tools"] if t["id"] == "sample/echo")
     assert "invalid_retained_inputs" in tool["blockers"]["setup"]
+
+
+def test_late_output_is_not_adopted(tmp_path,monkeypatch):
+    from caddforge.host.jobs import _results
+    from caddforge.host.assets import ProtocolError
+    from caddforge.core import Job,JobStatus,Result
+    import pytest
+    review="a"*32
+    (tmp_path/"reviews").mkdir()
+    descriptor={"blockers":{"results":[]},"spec":{"results":{"required":[]}},"outputs":[{"result_path_key":"late"}]}
+    (tmp_path/"reviews"/(review+".json")).write_text(json.dumps({"snapshot":{"descriptor":descriptor}}))
+    job=Job("late","echo",status=JobStatus.COMPLETED,run_directory=tmp_path,metadata={"host_review":review})
+    file=tmp_path/"late.txt"
+    result=Result(job.id,job.tool_name,job.status,paths={"late":file},extra={"host_sha256":{}})
+    monkeypatch.setattr("caddforge.host.jobs.load_result_for_job",lambda job:result)
+    file.write_text("late")
+    with pytest.raises(ProtocolError,match="stale_result"):
+        _results(tmp_path,job,{})

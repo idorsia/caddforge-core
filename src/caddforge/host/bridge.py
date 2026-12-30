@@ -25,6 +25,10 @@ MAX_FRAME = 4 * 1024 * 1024
 READ_ONLY = frozenset({"catalog", "readiness"})
 WORKSPACE = frozenset(
     {
+        "pipeline.plan_resume",
+        "pipeline.resume",
+        "pipeline.results",
+        "pipeline.capabilities",
         "editor",
         "upload",
         "download",
@@ -57,7 +61,20 @@ def _root() -> Path | None:
 def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
     """Process only enumerated operations. Never resolve caller-selected code."""
     root = _root()
-    features = READ_ONLY | WORKSPACE if root else READ_ONLY
+    features = (
+        READ_ONLY
+        | WORKSPACE
+        | {
+            "producer-review.v1",
+            "grouped-files.v1",
+            "pipeline.v1",
+            "monitor.v1",
+            "slurm.v1",
+            "packs.v1",
+        }
+        if root
+        else READ_ONLY
+    )
     if method == "hello":
         version = params.get("protocol")
         if not (
@@ -82,6 +99,10 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
     if method == "readiness":
         key = params.get("tool")
         target = params.get("target")
+        if root and target == "login":
+            from .scheduler import login
+
+            return login(root)
         if not isinstance(key, str) or target not in ("planning", "local", "allocated"):
             raise ProtocolError("invalid_tool_or_target")
         registrations, _ = scan_tools()
@@ -95,6 +116,14 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
     if method == "shutdown":
         return {}
     if root and method in WORKSPACE:
+        if method == "pipeline.capabilities":
+            return {
+                "version": 1,
+                "builtins": [],
+                "scatter": False,
+                "reduce": False,
+                "bindings": ["file"],
+            }
         if method == "editor":
             return editor(root, params, features)
         if method == "upload":
@@ -107,6 +136,7 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
                 "valid": True,
                 "settings": draft.snapshot["settings"],
                 "inputs": draft.snapshot["inputs"],
+                "diagnostics": draft.snapshot["readiness"].get("producer"),
             }
         if method == "review":
             return review(root, params, features)

@@ -116,6 +116,22 @@ def persist_result(job: Job, result: Result, *, registry_path: Path | None = Non
     if job.metadata.get("attempt_id"):
         result.extra["execution_attempt"] = job.metadata["attempt_id"]
         set_phase(job, "publishing")
+    if job.metadata.get("host_outputs"):
+        from .filesystem import file_sha256
+
+        if job.metadata.get("host_projection"):
+            from caddforge.plugins import get_tool
+
+            plugin = get_tool(job.metadata["section"], job.tool_name).plugin
+            plugin.publish_host_results(job, result)
+        keys = set(job.metadata["host_outputs"]) | set(result.extra.get("host_members", {}))
+        result.extra["host_sha256"] = {
+            key: file_sha256(path)
+            for key in keys
+            if key in result.paths
+            and (path := (root / result.paths[key]).resolve()).is_file()
+            and root.resolve() in path.parents
+        }
     if result.status == JobStatus.COMPLETED and "verify_output_collections" in job.metadata:
         from .artifacts import output_checksums
 
@@ -156,8 +172,12 @@ def _record_optional_export_recovery(job: Job, context: RuntimeContext) -> None:
         if report["state"] != "complete":
             atomic_write_json(
                 context.scratch_dir / f"export-recovery-{job.id}.json",
-                {"job_id": job.id, "run_directory": str(context.run_dir),
-                 "export": report, "metadata": job.metadata},
+                {
+                    "job_id": job.id,
+                    "run_directory": str(context.run_dir),
+                    "export": report,
+                    "metadata": job.metadata,
+                },
             )
     except Exception:
         logger.warning("Unable to save optional export recovery for %s", job.id, exc_info=True)

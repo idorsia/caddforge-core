@@ -1681,3 +1681,13 @@ For a coupled set, enforce completeness in the configuration model.
 Planning requirements cannot depend on later input binding. When checking
 an allocation in Python, pass the verified port names as `bound_inputs`
 (including an empty frozenset for no inputs) to assess the selected route.
+
+### Host v1 extensions (unreleased)
+
+Use a private absolute `CADDFORGE_HOST_ROOT` on shared storage. Negotiate
+`monitor.v1`, `slurm.v1`, `packs.v1`, `pipeline.v1`, `grouped-files.v1`
+and `producer-review.v1` independently. Existing local drafts remain valid.
+See the Host integration guide for profiles and the graph grammar. The
+installed-wheel test `python -m pytest tests/test_host_scheduler.py` runs
+the generated Slurm jobs under a simulated command suite without an allocation.
+It requires Linux, Bash, flock, tar and sha256sum. Live-site checks remain pending.
