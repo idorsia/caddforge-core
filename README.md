@@ -1,6 +1,6 @@
 # CADDForge Core
 
-Core **0.27.0**. Toolbox bundle **0.30.0** pins Core **0.27.0**.
+Core **0.28.0**. Toolbox bundle **0.31.0** pins Core **0.28.0**.
 
 CADDForge Core provides the **shared abstractions, config models, and CLI** that all CADDForge
 plugin tools build on. It is intentionally lightweight and backend-agnostic so that tool-specific
@@ -1682,7 +1682,7 @@ Planning requirements cannot depend on later input binding. When checking
 an allocation in Python, pass the verified port names as `bound_inputs`
 (including an empty frozenset for no inputs) to assess the selected route.
 
-### Host v1 extensions (unreleased)
+### Host v1 extensions
 
 Use a private absolute `CADDFORGE_HOST_ROOT` on shared storage. Negotiate
 `monitor.v1`, `slurm.v1`, `packs.v1`, `pipeline.v1`, `grouped-files.v1`
