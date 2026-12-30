@@ -122,6 +122,15 @@ def persist_result(job: Job, result: Result, *, registry_path: Path | None = Non
         result.extra["committed_outputs"] = output_checksums(
             result.paths, job.metadata["verify_output_collections"]
         )
+    if job.metadata.get("host_outputs"):
+        from .filesystem import file_sha256
+        if job.metadata.get("host_projection"):
+            from caddforge.plugins import get_tool
+            plugin=get_tool(job.metadata["section"],job.tool_name).plugin
+            plugin.publish_host_results(job,result)
+        keys=set(job.metadata["host_outputs"])|set(result.extra.get("host_members",{}))
+        result.extra["host_sha256"]={key:file_sha256(path) for key in keys
+            if key in result.paths and (path:=(root/result.paths[key]).resolve()).is_file() and root.resolve() in path.parents}
     result.paths.setdefault("result_record", root / "results" / "result_record.json")
     result.save(root / "results" / "result_record.json")
     result.save(root / "results" / "results.json")

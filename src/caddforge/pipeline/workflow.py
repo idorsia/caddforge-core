@@ -482,13 +482,13 @@ class DurablePipelineExecutor(PipelineExecutor):
                 if port.name not in review["inputs"]:
                     continue
                 path=getattr(cfg,port.config_field)
-                digest=file_sha256(path)
+                input_digest=file_sha256(path)
                 expected=review["inputs"][port.name][0].get("asset",{}).get("sha256")
-                if expected and digest!=expected:
+                if expected and input_digest!=expected:
                     raise ValueError("Reviewed stage input changed")
                 item=Item.model_validate(tool.plugin.inspect_host_input(port.name,path,0,review["settings"]))
                 items[port.name]=[item]
-                evidence[port.name]=[dict(asset=dict(sha256=digest),item=item.model_dump(mode="json"))]
+                evidence[port.name]=[dict(asset=dict(sha256=input_digest),item=item.model_dump(mode="json"))]
             validate_bindings(host_inputs(tool.plugin),items)
             preview=getattr(tool.plugin,"review_host_inputs",None)
             if callable(preview):

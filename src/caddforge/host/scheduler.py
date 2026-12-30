@@ -10,14 +10,15 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal
 
-from packaging.utils import canonicalize_name
 from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
 from pydantic import BaseModel, ConfigDict, Field
 
 from caddforge.config import BaseConfig
 from caddforge.core.execution_state import submission_lock
 from caddforge.core.filesystem import atomic_write_json, copy_verified, file_sha256
 from caddforge.core.pack_info import inspect_env_pack
+
 from .assets import ProtocolError
 from .readiness import Requirements, readiness
 
@@ -134,7 +135,7 @@ def policy(
     }
 
 
-def probe(root: Path, compute: dict[str, Any]) -> None:
+def probe(root: Path, attempt: str, compute: dict[str, Any]) -> None:
     """Run inside the pinned interpreter before invoking producer code."""
     import os
 
@@ -152,7 +153,7 @@ def probe(root: Path, compute: dict[str, Any]) -> None:
         and all(metadata.version(k) == v for k, v in compute["required_versions"].items())
     )
     atomic_write_json(
-        root / "worker-readiness.json",
+        root / f"worker-readiness-{attempt}.json",
         dict(
             compatible=compatible,
             cache=os.environ.get("CADDFORGE_PACK_OUTCOME"),

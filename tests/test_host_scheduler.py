@@ -5,15 +5,16 @@ import hashlib
 import json
 import os
 import platform
+import subprocess
 import sys
 import tarfile
-import subprocess
-from pathlib import Path
 from importlib.metadata import version
+from pathlib import Path
+
 import pytest
-from test_host_jobs import PRODUCER
-from host_v1.distribution import install
 from host_v1.client import Client, discover
+from host_v1.distribution import install
+from test_host_jobs import PRODUCER
 
 SCHEDULER = r"""#!/bin/bash
 set -eu
@@ -39,6 +40,7 @@ launch)
   export SLURM_JOB_ID="$n"
   script=$(cat "$n.script")
   echo RUNNING > "$n.state"
+  if [[ -e "fail-$n" ]]; then echo FAILED > "$n.state"; exit 1; fi
   if bash "$script" >"$(dirname "$script")/stdout.log" 2>"$(dirname "$script")/stderr.log"; then
     echo COMPLETED > "$n.state"
   else
@@ -49,6 +51,7 @@ launch)
 sacct|squeue)
   case "$*" in
     *JobName*|*%j*) cat *.name;;
+    *JobID%100*|*%T*) for arg;do for id in ${arg//,/ };do if [[ -f "$id.state" ]];then echo "$id|$(cat "$id.state")"; fi; done; done;;
     *) for arg; do if [[ -f "$arg.state" ]]; then cat "$arg.state"; fi; done;;
   esac;;
 scancel) echo CANCELLED > "$1.state";;
@@ -73,7 +76,9 @@ def site(tmp_path: Path):
         path.chmod(0o700)
     env = tmp_path / "env"
     (env / "bin").mkdir(parents=True)
-    (env / "bin/python").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
+    (env / "bin/python").write_text(
+        f'#!/bin/bash\nexport PYTHONPATH="{tmp_path}/installed"\nexec "{sys.executable}" "$@"\n'
+    )
     (env / "bin/python").chmod(0o700)
     (env / "conda-meta").mkdir()
     for name, v in (
@@ -231,7 +236,7 @@ def test_pipeline_resume(site, tmp_path):
             break
         time.sleep(0.3)
     assert plan["eligible"], plan
-    req = dict(job=job, key="retry", fingerprint=plan["fingerprint"])
+    req = dict(job=job, key="retry-after-cancel", fingerprint=plan["fingerprint"])
     assert c.call("pipeline.resume", **req)["job"] == job
     assert c.call("pipeline.resume", **req)["job"] == job
     for _ in range(25):
@@ -241,3 +246,98 @@ def test_pipeline_resume(site, tmp_path):
     result = c.call("results", job=job)["rows"]
     assert result[0]["job"] == stages[0]["job"]
     assert result[1]["phase"] == "completed"
+
+
+def test_failed_stage_and_queued_resume(site, tmp_path):
+    import time
+
+    c, draft = site
+    compute = draft.pop("compute")
+    first = dict(**draft, id="first", outputs=["reply"])
+    second = dict(first, id="second", inputs={}, links={"document": "first.reply"})
+    graph = dict(version=1, compute=compute, stages=[first, second])
+    review = c.call("review", graph=graph)
+    (tmp_path / "auto").touch()
+    (tmp_path / "fail-10002").touch()
+    req = dict(review=review["review"], fingerprint=review["fingerprint"], key="fail")
+    job = c.call("submit", **req)["job"]
+    for _ in range(30):
+        status = c.call("status", job=job)
+        if status["status"] == "FAILED" and status["pin"] == "retirable":
+            break
+        time.sleep(0.3)
+    assert status["status"] == "FAILED" and status["child_count"] == 2, status
+    assert any(child["status"] == "FAILED" for child in status["children"])
+    original = c.call("results", job=job)["rows"][0]
+    (tmp_path / "auto").unlink()
+    plan = c.call("pipeline.plan_resume", job=job)
+    assert plan["eligible"], plan
+    resume = dict(job=job, key="recover-after-failed-stage", fingerprint=plan["fingerprint"])
+    assert c.call("pipeline.resume", **resume)["job"] == job
+    queued = c.call("status", job=job)
+    assert queued["scheduler_id"] == "10003" and queued["worker"] is None, queued
+    assert c.call("lookup", **req)["pin"] == "held"
+    (tmp_path / "auto").touch()
+    subprocess.run(["launch", "10003"], env=c.env, check=True, timeout=40)
+    assert c.call("status", job=job)["status"] == "COMPLETED"
+    assert c.call("results", job=job)["rows"][0] == original
+    assert len(list(tmp_path.glob("*.args"))) == 5
+
+
+def test_stale_heartbeat_and_scheduler_uncertainty(site, tmp_path):
+    c, draft = site
+    review = c.call("review", **draft)
+    job = c.call(
+        "submit", review=review["review"], fingerprint=review["fingerprint"], key="uncertain"
+    )["job"]
+    status = c.call("status", job=job)
+    assert status["telemetry"] == "unavailable"
+    run = Path((tmp_path / "10000.script").read_text().strip()).parent
+    progress = dict(
+        job_id=job,
+        attempt_id=status["attempt"],
+        schema_version=2,
+        stage="quiet",
+        current=1,
+        total=2,
+        percent=50,
+        updated_at="2000-01-01T00:00:00+00:00",
+    )
+    (run / "results/progress.json").write_text(json.dumps(progress))
+    (tmp_path / "10000.state").write_text("UNRECOGNIZED")
+    status = c.call("status", job=job)
+    assert status["telemetry"] == "stale" and status["stage"] == "quiet"
+    assert status["pin"] == "held" and status["uncertain"]
+    (tmp_path / "10000.state").write_text("REQUEUED")
+    assert c.call("cancel", job=job)["status"] == "CANCELLED"
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_machine", "interrupted"])
+def test_worker_refuses_unverified_environment(site, tmp_path, fault):
+    c, draft = site
+    archive = tmp_path / "test.tar.gz"
+    env = tmp_path / "env"
+    if fault == "wrong_machine":
+        for path in (env / "conda-meta").glob("*.json"):
+            path.write_text(path.read_text().replace("linux-64", "linux-aarch64"))
+    if fault == "interrupted":
+        (env / "bin/conda-unpack").write_text("raise SystemExit(1)")
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(env, arcname=".")
+    path = tmp_path / "workspace/profiles.json"
+    profiles = json.loads(path.read_text())
+    profiles["test"]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    path.write_text(json.dumps(profiles))
+    review = c.call("review", **draft)
+    job = c.call("submit", review=review["review"], fingerprint=review["fingerprint"], key=fault)[
+        "job"
+    ]
+    if fault == "missing":
+        next((tmp_path / "workspace/packs").glob("*/*.gz")).unlink()
+    assert subprocess.run(["launch", "10000"], env=c.env, timeout=30).returncode != 0
+    status = c.call("status", job=job)
+    assert status["status"] == "FAILED"
+    if fault == "wrong_machine":
+        assert status["worker"]["compatible"] is False
+    elif fault == "interrupted":
+        assert not list((tmp_path / "cache").rglob(".caddforge_complete"))

@@ -62,7 +62,16 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
     """Process only enumerated operations. Never resolve caller-selected code."""
     root = _root()
     features = (
-        READ_ONLY | WORKSPACE | {"pipeline.v1", "monitor.v1", "slurm.v1", "packs.v1"}
+        READ_ONLY
+        | WORKSPACE
+        | {
+            "producer-review.v1",
+            "grouped-files.v1",
+            "pipeline.v1",
+            "monitor.v1",
+            "slurm.v1",
+            "packs.v1",
+        }
         if root
         else READ_ONLY
     )
@@ -127,6 +136,7 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
                 "valid": True,
                 "settings": draft.snapshot["settings"],
                 "inputs": draft.snapshot["inputs"],
+                "diagnostics": draft.snapshot["readiness"].get("producer"),
             }
         if method == "review":
             return review(root, params, features)

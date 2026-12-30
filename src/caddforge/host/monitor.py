@@ -13,6 +13,7 @@ from caddforge.core.job_logs import iter_job_log_sources
 from caddforge.core.job_registry import get_job_tree
 from caddforge.core.reporting import read_progress, utc_now
 from caddforge.core.status_refresh import refresh_job_status
+
 from .assets import ProtocolError, page
 from .catalog import fingerprint
 
@@ -126,10 +127,12 @@ def logs(root: Path, job: Job, params: dict[str, Any]) -> dict[str, Any]:
 
 def scheduler_state(root: Path, job: Job, *, cancel: bool = False) -> dict[str, Any]:
     """A successful scancel is a request. Retain evidence until the whole family stops."""
-    from caddforge.core.backends.slurm import SlurmBackend
-    from caddforge.core.filesystem import atomic_write_json
-    from caddforge.core.execution_state import submission_lock
     import json
+    import subprocess
+
+    from caddforge.core.backends.slurm import SlurmBackend
+    from caddforge.core.execution_state import submission_lock
+    from caddforge.core.filesystem import atomic_write_json
 
     registry = root / "registry.sqlite"
     backend = SlurmBackend(registry_path=registry)
@@ -140,8 +143,13 @@ def scheduler_state(root: Path, job: Job, *, cancel: bool = False) -> dict[str, 
     uncertain = False
     active = False
     members = family(root, job)
+    observations = (
+        backend.observe_statuses(members)
+        if len(members) > 1
+        else {job.id: backend.observe_status(job)}
+    )
     for child in members:
-        observed = backend.observe_status(child)
+        observed = observations.get(child.id)
         if observed is None:
             uncertain = True
         elif observed not in TERMINAL:
@@ -149,11 +157,11 @@ def scheduler_state(root: Path, job: Job, *, cancel: bool = False) -> dict[str, 
             if cancel:
                 try:
                     backend.cancel(backend.restore_handle(child), persist=False)
-                except (OSError, RuntimeError):
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     uncertain = True
     if not set(job.metadata.get("child_job_ids", [])).issubset({j.id for j in members}):
         uncertain = True
-    probe = directory / "worker-readiness.json"
+    probe = directory / f"worker-readiness-{job.metadata.get('attempt_id')}.json"
     return dict(
         uncertain=uncertain,
         scheduler_id=job.metadata.get("slurm_job_id"),

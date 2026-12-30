@@ -233,19 +233,27 @@ class SlurmBackend(Backend):
         # Persist initial metadata and registry entry before submission.
         job.status = JobStatus.PENDING
         job.save_metadata(run_dir / "metadata.json")
+        if job.metadata.get("job_kind")=="pipeline":
+            from ..execution_family import Family
+            family=Family(run_dir)
+            if job.id in family.entries():
+                family.record(job)
         record_job(job, registry_path=self.registry_path)
 
         self._write_payload(payload_path, job, run_callable)
         self._write_script(script_path, payload_path, run_dir)
 
-        if job.metadata.get("host_compute"):
-            self.sbatch_options.append("--job-name=cf-"+job.metadata["attempt_id"])
         set_phase(job, "submitting")
+        original_options=self.sbatch_options
+        if job.metadata.get("host_compute"):
+            self.sbatch_options=[*original_options,"--job-name=cf-"+job.metadata["attempt_id"]]
         try:
             slurm_job_id = self._submit_script(script_path, run_dir)
         except SubmissionRejectedError:
             set_phase(job, "rejected")
             raise
+        finally:
+            self.sbatch_options=original_options
         # Keep the submission intent if acknowledgement/handle persistence fails.
         save_handle(job, slurm_job_id=slurm_job_id)
         job.metadata.setdefault("backend", self.name)
@@ -416,7 +424,7 @@ class SlurmBackend(Backend):
         user=getpass.getuser()
         matches=set()
         for command in ([self.squeue_path,"-h","-u",user,"-n",name,"-o","%i|%j"],
-                        [self.sacct_path,"-X","-n","-P","-u",user,"--name",name,"-S","1970-01-01","-o","JobIDRaw,JobName"]):
+                        [self.sacct_path,"-X","-n","-P","-u",user,"--name",name,"-S","now-30days","-o","JobIDRaw,JobName"]):
             try:
                 response=subprocess.run(command,capture_output=True,text=True,timeout=10)
             except (OSError,subprocess.TimeoutExpired):
@@ -437,6 +445,21 @@ class SlurmBackend(Backend):
             state = self._query_sacct(handle.slurm_job_id) or self._query_squeue(handle.slurm_job_id)
         except (OSError,subprocess.TimeoutExpired):
             return None
+        return self._observed_state(state,strict=bool(job.metadata.get("host_compute")))
+
+    def _observed_state(self, state:str|None, *, strict:bool)->JobStatus|None:
+        """Unrecognized scheduler extensions are never terminal evidence for Host jobs."""
+        if state and not state.strip():
+            return None
+        if state and strict:
+            native=state.split()[0].split("+")[0].upper()
+            if native in {"REQUEUED","REQUEUE_HOLD","REQUEUE_FED","SPECIAL_EXIT"}:
+                return JobStatus.PENDING
+            if native in {"SIGNALING","STAGE_OUT","STOPPED"}:
+                return JobStatus.RUNNING
+            if self._map_slurm_state(state)==JobStatus.FAILED and native not in {
+                "FAILED","BOOT_FAIL","DEADLINE","NODE_FAIL","OUT_OF_MEMORY","TIMEOUT","PREEMPTED","REVOKED"}:
+                return None
         return self._map_slurm_state(state) if state else None
 
     def observe_statuses(self, jobs: list[Job]) -> dict[str, JobStatus | None]:
@@ -444,6 +467,7 @@ class SlurmBackend(Backend):
         handles = {job.id: self.restore_handle(job) for job in jobs}
         result = {job.id: None for job in jobs}
         identifiers = list(dict.fromkeys(h.slurm_job_id for h in handles.values() if h is not None))
+        strict=any(j.metadata.get("host_compute") for j in jobs)
         states = {}
         for start in range(0, len(identifiers), 500):
             batch = identifiers[start : start + 500]
@@ -465,7 +489,7 @@ class SlurmBackend(Backend):
                     for line in accounting.stdout.splitlines():
                         pieces = line.strip().split("|")
                         if len(pieces) >= 2 and pieces[0] in batch:
-                            states[pieces[0]] = self._map_slurm_state(pieces[1])
+                            states[pieces[0]] = self._observed_state(pieces[1], strict=strict)
                 missing = [identifier for identifier in batch if identifier not in states]
                 if missing:
                     queued = subprocess.run(
@@ -478,7 +502,7 @@ class SlurmBackend(Backend):
                         for line in queued.stdout.splitlines():
                             pieces = line.strip().split("|")
                             if len(pieces) == 2 and pieces[0] in missing:
-                                states[pieces[0]] = self._map_slurm_state(pieces[1])
+                                states[pieces[0]] = self._observed_state(pieces[1], strict=strict)
             except (OSError, subprocess.TimeoutExpired):
                 continue  # Missing observations remain uncertain.
         for identifier, handle in handles.items():
@@ -554,7 +578,7 @@ class SlurmBackend(Backend):
         """
         result = subprocess.run(
             [self.scancel_path, handle.slurm_job_id],
-            capture_output=True,
+            capture_output=True, timeout=15,
             text=True,
         )
         if result.returncode != 0:
@@ -696,6 +720,8 @@ class SlurmBackend(Backend):
         )
         if reviewed:
             self.setup_commands[2:2]=[
+                'unset PYTHONPATH PYTHONHOME',
+                'export PYTHONNOUSERSITE=1',
                 '[[ -n "${SLURM_JOB_ID:-}" ]] || exit 1',
                 'echo "$ENV_PACK_SHA256  $ENV_PACK_SOURCE" | sha256sum -c - >/dev/null',
                 'export CADDFORGE_PACK_OUTCOME=reused' if self.env_cache_enabled else 'export CADDFORGE_PACK_OUTCOME=private',
@@ -1072,7 +1098,7 @@ class SlurmBackend(Backend):
                 slurm_job_id,
                 "--parsable2",
             ],
-            capture_output=True,
+            capture_output=True, timeout=15,
             text=True,
         )
         if result.returncode != 0 or not result.stdout.strip():
@@ -1090,7 +1116,7 @@ class SlurmBackend(Backend):
         """
         result = subprocess.run(
             [self.squeue_path, "-h", "-j", slurm_job_id, "-o", "%T"],
-            capture_output=True,
+            capture_output=True, timeout=15,
             text=True,
         )
         if result.returncode != 0 or not result.stdout.strip():

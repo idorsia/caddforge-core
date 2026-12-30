@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any, Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from caddforge.core.execution import load_result_for_job
-from caddforge.core.filesystem import atomic_write_json, file_sha256
 from caddforge.core.execution_state import submission_lock
+from caddforge.core.filesystem import atomic_write_json, file_sha256
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_resume import plan_job_resume, resume_recorded_job
 from caddforge.pipeline.workflow import PipelineRunConfig
 from caddforge.plugins import get_tool
+
 from .assets import Assets, ProtocolError, page, result_location
 from .drafts import Draft, prepare
 from .monitor import family
@@ -133,7 +135,7 @@ def action(root: Path, job: Job, method: str, params: dict[str, Any]) -> dict[st
         )
     if method == "pipeline.resume":
         if not all(
-            isinstance(params.get(k), str) and 0 < len(params[k]) <= 128
+            isinstance(params.get(k), str) and 16 <= len(params[k]) <= 128
             for k in ("key", "fingerprint")
         ):
             raise ProtocolError("invalid_submission")

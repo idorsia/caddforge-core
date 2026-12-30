@@ -206,6 +206,8 @@ def submit_task_graph(
         )
         active: set[str] = set()
         for task in [*tasks, finalizer]:
+            if parent.metadata.get("host_compute"):
+                task.job.metadata["host_compute"]=parent.metadata["host_compute"]
             task.job.backend = parent.backend
             _reload(task.job)
             if task.job.id != parent.id and parent.metadata.get("results_export_include_children"):
